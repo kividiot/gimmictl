@@ -40,6 +40,10 @@ settings needs `--allow-untested`. Keyboards without HE use other protocols and 
 There are no firmware updates, calibration or factory reset. The keyboard stores settings in
 flash and cannot report most of them back.
 
+Tried it on another model or firmware? Please
+[report how it went](https://github.com/kividiot/gimmictl/issues/new?template=report.yml), also if
+everything worked.
+
 ## Install
 
     cargo build --release

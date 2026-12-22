@@ -1,0 +1,44 @@
+name: Bug or test report
+description: Something does not work, or you tried gimmictl on a keyboard
+body:
+  - type: dropdown
+    id: kind
+    attributes:
+      label: What is this?
+      options:
+        - Something does not work
+        - It works on my keyboard
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Keyboard
+      description: Model, size and layout
+      placeholder: GMMK 3 PRO HE 75% Wireless, ANSI
+    validations:
+      required: true
+  - type: textarea
+    id: info
+    attributes:
+      label: Output of `gimmictl --verbose info`
+      description: This only reads from the keyboard. If your model is not found, paste the keyboard's line from `lsusb` instead.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What did you do, and what happened?
+      description: For a problem, include the command with `--verbose` and what you expected. For a test, list which commands worked.
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Linux distribution and gimmictl version
+      description: The version is shown by `gimmictl --version`
+      placeholder: Arch Linux, gimmictl 0.1.0
+  - type: markdown
+    attributes:
+      value: Please do not attach firmware or other files from Glorious.
