@@ -5,7 +5,7 @@ PRO HE; other models are welcome. Not affiliated with, endorsed by or supported 
 
 The name is GMMK read aloud, "gimmick": an ingenious or novel device. Plus "ctl", because Linux.
 
-Run `gimmictl` on its own for a terminal app with lighting, profiles and device information.
+Run `gimmictl` on its own for a terminal app with lighting, profiles, actuation and device information.
 Nothing changes on the keyboard until you press Enter. In terminals with 24-bit color it also
 previews the lighting, as an impression only; `a` stops the animation. Everything also works as a
 command:
@@ -33,7 +33,7 @@ Early. "Tried" means on one keyboard, a GMMK 3 HE 75% ISO (`342d:e3f3`).
 | Terminal app | Yes |
 | `light` | Yes: 14 of the 19 effects seen so far, on keys and side lights, stored per profile |
 | `sleep` | No: the keyboard answers but does not store the timer (main firmware 103, RF 100, LED 100) |
-| `actuation` | Not yet, dry run only |
+| `actuation` | Yes, with and without `--rapid-trigger`, judged by feel; stored per profile |
 | `polling` | Sent and accepted, but the effect is not confirmed |
 
 The other GMMK 3 HE and PRO HE models use the same protocol but are untested, so changing their

@@ -1,11 +1,12 @@
 //! The terminal app. The keyboard needs about half a second per command, so a worker thread
 //! talks to it while this one keeps drawing.
 use crate::{
-    describe_device, hex, info_queries, open_keyboard,
+    describe_actuation, describe_device, hex, info_queries, open_keyboard,
     preview::{self, Preview},
     zone_label, ZoneArg,
 };
 use gimmictl::{
+    actuation::{self, RapidTrigger, Travel},
     lighting::{parse_color, Effect, Lighting, EFFECTS},
     protocol as p,
 };
@@ -32,7 +33,8 @@ const HERE: Style = Style::new()
 const SPINNER: [&str; 4] = ["◐", "◓", "◑", "◒"];
 const TICK: Duration = Duration::from_millis(50);
 const STEP: u8 = 5;
-const SCREENS: [&str; 3] = ["Lighting", "Profiles", "Device"];
+const SCREENS: [&str; 4] = ["Lighting", "Profiles", "Actuation", "Device"];
+const TRAVEL_ROWS: [&str; 4] = ["Registers at", "Rapid trigger", "  Press", "  Release"];
 const PALETTE: [[u8; 3]; 9] = [
     [0xff, 0xff, 0xff],
     [0xff, 0x00, 0x00],
@@ -50,6 +52,7 @@ enum Request {
     Refresh,
     Profile(u8),
     Light(Lighting, ZoneArg),
+    Actuation(Travel, Option<RapidTrigger>),
 }
 
 type Row = (&'static str, String);
@@ -63,6 +66,8 @@ enum Update {
     Profile(u8),
     /// The profile the lighting was stored in, and what was sent.
     Lit(u8, Lighting, ZoneArg),
+    /// The same for actuation.
+    Actuated(u8, Travel, Option<RapidTrigger>),
     /// What a dry run would have sent.
     Dry(Vec<String>),
     Failed(String),
@@ -180,6 +185,13 @@ fn handle(request: &Request, allow_untested: bool) -> Result<Update, String> {
             }
             Ok(Update::Lit(profile, lighting.clone(), *zone))
         }
+        Request::Actuation(point, rapid) => {
+            let active = p::parse_profile_and_layer(&keyboard.query(&p::get_profile())?)?;
+            let report = actuation::set_all_keys(active, *point, *rapid)?;
+            keyboard.send(&actuation::use_custom())?;
+            keyboard.send(&report)?;
+            Ok(Update::Actuated(active.0, *point, *rapid))
+        }
     }
 }
 
@@ -199,6 +211,15 @@ fn dry(request: &Request) -> Update {
                     .map(|z| line(zone_label(*z), &lighting.report(*z))),
             )
             .collect(),
+        // As if the keyboard answered profile 1, layer 1.
+        Request::Actuation(point, rapid) => match actuation::set_all_keys((0, 0), *point, *rapid) {
+            Ok(report) => vec![
+                query,
+                line("custom actuation", &actuation::use_custom()),
+                line("actuation", &report),
+            ],
+            Err(e) => return Update::Failed(e),
+        },
     })
 }
 
@@ -276,6 +297,13 @@ struct App {
     rows: Vec<Row>,
     /// Lighting set by this run, per profile. The keyboard cannot report it.
     lit: [Option<(Lighting, ZoneArg)>; 3],
+    /// Index into `TRAVEL_ROWS`.
+    travel_row: usize,
+    point: Travel,
+    rapid_on: bool,
+    rapid: RapidTrigger,
+    /// Actuation set by this run, per profile. The keyboard cannot report it.
+    actuated: [Option<(Travel, Option<RapidTrigger>)>; 3],
     /// Seconds since the start; `time` stands still while animations are off.
     clock: f32,
     time: f32,
@@ -286,6 +314,29 @@ struct App {
     failed: bool,
     status: Vec<String>,
     quit: bool,
+}
+
+/// A row with a value that ←→ change, highlighted if the user is on it.
+fn setting_line(label: &str, value: Vec<Span<'static>>, here: bool) -> Line<'static> {
+    let (marker, style) = if here {
+        ("▶", HERE)
+    } else {
+        (" ", Style::new())
+    };
+    let arrow = |a: &'static str| {
+        if here {
+            a.fg(ACCENT).bold()
+        } else {
+            " ".repeat(a.chars().count()).into()
+        }
+    };
+    let mut line = Line::from(vec![
+        Span::styled(format!("{marker} {label:<13}"), style),
+        arrow(" ◀ "),
+    ]);
+    line.extend(value);
+    line.push_span(arrow(" ▶"));
+    line
 }
 
 impl App {
@@ -310,6 +361,11 @@ impl App {
             active_profile: None,
             rows: Vec::new(),
             lit: [None, None, None],
+            travel_row: 0,
+            point: Travel::DEFAULT,
+            rapid_on: false,
+            rapid: RapidTrigger::default(),
+            actuated: [None; 3],
             busy: false,
             failed: false,
             status: Vec::new(),
@@ -348,6 +404,12 @@ impl App {
                 self.lit[n as usize] = Some((lighting, zone));
                 vec![format!("✓ sent {what}, stored in profile {}", n + 1)]
             }
+            Update::Actuated(n, point, rapid) => {
+                self.active_profile = Some(n);
+                self.actuated[n as usize] = Some((point, rapid));
+                let what = describe_actuation(point, rapid);
+                vec![format!("✓ sent {what}, stored in profile {}", n + 1)]
+            }
             Update::Dry(lines) => lines,
             Update::Failed(e) => {
                 self.failed = true;
@@ -370,7 +432,7 @@ impl App {
             KeyCode::Char('q') => self.quit = true,
             KeyCode::Char('a') => self.animate = !self.animate,
             KeyCode::Char('r') if !self.busy => return Some(Request::Refresh),
-            KeyCode::Char(c @ '1'..='3') => {
+            KeyCode::Char(c @ '1'..='4') => {
                 self.screen = c as usize - '1' as usize;
                 self.pane = Pane::Main;
             }
@@ -380,6 +442,7 @@ impl App {
                 (Pane::Tabs, _) => self.on_tabs_key(code),
                 (_, 0) => return self.on_lighting_key(code),
                 (_, 1) => return self.on_profile_key(code),
+                (_, 2) => return self.on_actuation_key(code),
                 _ if matches!(code, KeyCode::Up | KeyCode::Esc) => self.pane = Pane::Tabs,
                 _ => {}
             },
@@ -419,6 +482,36 @@ impl App {
             _ => {}
         }
         None
+    }
+
+    fn on_actuation_key(&mut self, code: KeyCode) -> Option<Request> {
+        match code {
+            KeyCode::Up if self.travel_row == 0 => self.pane = Pane::Tabs,
+            KeyCode::Up => self.travel_row -= 1,
+            KeyCode::Down => self.travel_row = (self.travel_row + 1).min(TRAVEL_ROWS.len() - 1),
+            KeyCode::Esc => self.pane = Pane::Tabs,
+            KeyCode::Left | KeyCode::Right => {
+                let up = code == KeyCode::Right;
+                match self.travel_row {
+                    0 => self.point = self.point.step(up),
+                    1 => self.rapid_on = !self.rapid_on,
+                    2 if self.rapid_on => self.rapid.press = self.rapid.press.step(up),
+                    3 if self.rapid_on => self.rapid.release = self.rapid.release.step(up),
+                    _ => {}
+                }
+            }
+            KeyCode::Enter if !self.busy => {
+                let (point, rapid) = self.actuation();
+                return Some(Request::Actuation(point, rapid));
+            }
+            _ => {}
+        }
+        None
+    }
+
+    /// What Enter would send.
+    fn actuation(&self) -> (Travel, Option<RapidTrigger>) {
+        (self.point, self.rapid_on.then_some(self.rapid))
     }
 
     fn on_lighting_key(&mut self, code: KeyCode) -> Option<Request> {
@@ -624,6 +717,7 @@ impl App {
         match self.screen {
             0 => self.draw_lighting(frame, body),
             1 => self.draw_profiles(frame, body),
+            2 => self.draw_actuation(frame, body),
             _ => self.draw_device(frame, body),
         }
 
@@ -661,6 +755,7 @@ impl App {
             (Pane::Settings, _) => place.push(SETTINGS[self.setting].name().into()),
             (Pane::Main, 0) => place.push(self.effect().name.into()),
             (Pane::Main, 1) => place.push(format!("Profile {}", self.selected_profile + 1)),
+            (Pane::Main, 2) => place.push(TRAVEL_ROWS[self.travel_row].trim().into()),
             _ => {}
         }
         let keys: &[(&str, &str)] = match (self.pane, self.screen) {
@@ -675,7 +770,7 @@ impl App {
                 ("a", "animation on/off"),
                 ("q", "quit"),
             ],
-            (Pane::Settings, _) => &[
+            (Pane::Settings, _) | (_, 2) => &[
                 ("↑↓", "move"),
                 ("←→", "change"),
                 ("Esc", "back"),
@@ -738,49 +833,15 @@ impl App {
                     Setting::Zone => vec![zone_name(self.zone).into()],
                 };
                 let here = self.pane == Pane::Settings && i == self.setting;
-                let label = format!("{} {:<11}", if here { "▶" } else { " " }, setting.name());
-                let style = if here { HERE } else { Style::new() };
-                let arrow = |a: &'static str| {
-                    if here {
-                        a.fg(ACCENT).bold()
-                    } else {
-                        "  ".into()
-                    }
-                };
-                let mut line = Line::from(vec![Span::styled(label, style), arrow(" ◀ ")]);
-                if !here {
-                    line.push_span(" ");
-                }
-                line.extend(value);
-                line.push_span(arrow(" ▶"));
-                line
+                setting_line(setting.name(), value, here)
             })
             .collect();
 
-        let button = match self.active_profile {
-            Some(n) => format!(" Enter  Apply to profile {} ", n + 1),
-            None => " Enter  Apply to the active profile ".into(),
-        };
         let last = self
             .active_profile
             .and_then(|n| self.lit[n as usize].as_ref());
         let current = self.lighting().ok().map(|l| (l, self.zone));
-        let (button_style, note) = if last.is_some() && last == current.as_ref() {
-            (
-                Style::new().dim(),
-                "✓ this is what the keyboard was sent last".green(),
-            )
-        } else {
-            (
-                Style::new().fg(Color::Black).bg(Color::Green).bold(),
-                "● not applied yet, replaces the lighting there now".yellow(),
-            )
-        };
-        lines.extend([
-            Line::default(),
-            Line::from(vec!["  ".into(), Span::styled(button, button_style)]),
-            Line::from(vec!["  ".into(), note]),
-        ]);
+        lines.extend(self.apply_lines(last.is_some() && last == current.as_ref(), "lighting"));
         let mut block = self.pane_block("Settings", Pane::Settings);
         let inner = block.inner(right);
         let effect = self.effect();
@@ -814,6 +875,71 @@ impl App {
             }
             .draw(area, frame.buffer_mut());
         }
+    }
+
+    /// The Apply button, and whether the keyboard already has these values.
+    fn apply_lines(&self, sent: bool, what: &str) -> [Line<'static>; 3] {
+        let button = match self.active_profile {
+            Some(n) => format!(" Enter  Apply to profile {} ", n + 1),
+            None => " Enter  Apply to the active profile ".into(),
+        };
+        let (style, note) = if sent {
+            (
+                Style::new().dim(),
+                "✓ this is what the keyboard was sent last".green(),
+            )
+        } else {
+            (
+                Style::new().fg(Color::Black).bg(Color::Green).bold(),
+                format!("● not applied yet, replaces the {what} there now").yellow(),
+            )
+        };
+        [
+            Line::default(),
+            Line::from(vec!["  ".into(), Span::styled(button, style)]),
+            Line::from(vec!["  ".into(), note]),
+        ]
+    }
+
+    fn draw_actuation(&self, frame: &mut Frame, area: Rect) {
+        let bar = |travel: Travel| -> Span {
+            let filled = travel.tenths() as usize / 2; // 20 blocks are 4 mm, the full travel
+            format!("{}{} {travel}", "█".repeat(filled), "░".repeat(20 - filled)).into()
+        };
+        let mut lines: Vec<Line> = TRAVEL_ROWS
+            .iter()
+            .enumerate()
+            .map(|(i, label)| {
+                let value = match i {
+                    0 => bar(self.point),
+                    1 if self.rapid_on => "on".green().bold(),
+                    1 => "off".into(),
+                    _ if !self.rapid_on => "turn on rapid trigger first".dim(),
+                    2 => bar(self.rapid.press),
+                    _ => bar(self.rapid.release),
+                };
+                let here = self.pane == Pane::Main && i == self.travel_row;
+                setting_line(label, vec![value], here)
+            })
+            .collect();
+        let sent = self.active_profile.and_then(|n| self.actuated[n as usize]);
+        lines.extend(self.apply_lines(sent == Some(self.actuation()), "actuation"));
+        lines.push(Line::default());
+        lines.extend(
+            [
+                "  Lower registers sooner, higher needs a deeper press.",
+                "  Rapid trigger releases and presses again on small movements.",
+                "  Applies to all keys. The keyboard cannot report what it has now.",
+            ]
+            .map(|text| Line::from(text).dim()),
+        );
+        frame.render_widget(
+            Paragraph::new(lines)
+                .wrap(Wrap { trim: false })
+                .block(self.pane_block("Actuation", Pane::Main)),
+            area,
+        );
+        self.paint_border(frame, area, Pane::Main);
     }
 
     fn color_spans(&self) -> Vec<Span<'static>> {
@@ -907,7 +1033,11 @@ mod tests {
         ] {
             assert_eq!(app.on_key(code.into()), None);
         }
-        assert_eq!(press(&mut app, &[Char('3'), Enter]), None); // Device screen
+        assert_eq!(
+            press(&mut app, &[Char('3'), Right, Down, Left, Down, Left]),
+            None
+        );
+        assert_eq!(press(&mut app, &[Char('4'), Enter]), None); // Device screen
         assert_eq!(press(&mut app, &[Char('1'), Up, Esc, Enter]), None); // opens the screen
         assert_eq!(
             press(&mut app, &[Char('2'), Down, Enter]),
@@ -916,6 +1046,7 @@ mod tests {
         app.busy = true;
         assert_eq!(press(&mut app, &[Enter]), None);
         assert_eq!(press(&mut app, &[Char('1'), Enter]), None);
+        assert_eq!(press(&mut app, &[Char('3'), Enter]), None);
         assert_eq!(press(&mut app, &[Char('r')]), None);
     }
 
@@ -936,7 +1067,7 @@ mod tests {
         assert_eq!(at(&[Left, Tab, Tab]), (0, Pane::Settings));
         assert_eq!(at(&[Tab]), (0, Pane::Tabs));
         assert_eq!(at(&[BackTab]), (0, Pane::Settings));
-        assert_eq!(at(&[Char('3')]), (2, Pane::Main)); // has no settings pane
+        assert_eq!(at(&[Char('4')]), (3, Pane::Main)); // has no settings pane
     }
 
     #[test]
@@ -961,6 +1092,30 @@ mod tests {
                 ZoneArg::Keys
             ))
         );
+    }
+
+    #[test]
+    fn builds_the_chosen_actuation() {
+        use KeyCode::*;
+        let mm = |s| actuation::parse_travel(s).unwrap();
+        let mut app = App::new(true);
+        // Press and release do nothing while rapid trigger is off.
+        let sent = press(&mut app, &[Char('3'), Left, Down, Down, Right, Enter]);
+        assert_eq!(sent, Some(Request::Actuation(mm("1.9"), None)));
+        let sent = press(&mut app, &[Up, Right, Down, Right, Down, Right, Enter]);
+        let rapid = actuation::parse_rapid_trigger("0.3,0.4").unwrap();
+        assert_eq!(sent, Some(Request::Actuation(mm("1.9"), Some(rapid))));
+
+        app.on_update(Update::Actuated(2, mm("1.9"), Some(rapid)));
+        let text = screen(&app, 80, 24);
+        assert!(
+            text.contains("sent last") && text.contains("profile 3"),
+            "{text}"
+        );
+        press(&mut app, &[Left]);
+        let text = screen(&app, 80, 24);
+        assert!(text.contains("not applied yet"), "{text}");
+        println!("{text}");
     }
 
     #[test]

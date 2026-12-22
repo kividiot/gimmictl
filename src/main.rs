@@ -434,6 +434,13 @@ fn light(cli: &Cli, lighting: &Lighting, zone: ZoneArg) -> Result<(), String> {
     Ok(())
 }
 
+fn describe_actuation(point: Travel, rapid: Option<RapidTrigger>) -> String {
+    let rapid = rapid.map_or("off".into(), |r| {
+        format!("{} press, {} release", r.press, r.release)
+    });
+    format!("actuation {point}, rapid trigger {rapid}")
+}
+
 fn set_actuation(cli: &Cli, point: Travel, rapid: Option<RapidTrigger>) -> Result<(), String> {
     let link = Link::open(cli, true)?;
     let active = match link.query("active profile query", &p::get_profile())? {
@@ -447,18 +454,13 @@ fn set_actuation(cli: &Cli, point: Travel, rapid: Option<RapidTrigger>) -> Resul
     link.send("custom actuation", &actuation::use_custom())?;
     link.send("actuation", &report)?;
     if !cli.dry_run {
-        let rapid = rapid.map_or("off".into(), |r| {
-            format!("{} press, {} release", r.press, r.release)
-        });
         println!(
-            "sent to profile {}, layer {}: actuation {point}, rapid trigger {rapid}",
+            "sent to profile {}, layer {}: {}",
             active.0 + 1,
-            active.1 + 1
+            active.1 + 1,
+            describe_actuation(point, rapid)
         );
-        println!(
-            "The keyboard cannot report this back, and may return to a built-in preset when you \
-             switch profile. Run the command again if it does."
-        );
+        println!("The keyboard cannot report this back, so press some keys to check.");
     }
     Ok(())
 }

@@ -15,8 +15,31 @@ pub const MIN: Travel = Travel(2);
 pub const MAX: Travel = DEADZONE;
 
 impl Travel {
+    /// What the official app starts from.
+    pub const DEFAULT: Self = Self(20);
+
+    /// One tenth more or less, within the limits.
+    pub fn step(self, up: bool) -> Self {
+        let next = if up { self.0 + 1 } else { self.0 - 1 };
+        Self(next).clamp(MIN, MAX)
+    }
+
+    pub fn tenths(self) -> u8 {
+        self.0
+    }
+
     fn byte(self) -> u8 {
         self.0 - 1
+    }
+}
+
+impl Default for RapidTrigger {
+    /// What the official app starts from.
+    fn default() -> Self {
+        Self {
+            press: Travel(2),
+            release: Travel(3),
+        }
     }
 }
 
@@ -118,6 +141,13 @@ mod tests {
         );
         assert!(set_all_keys((3, 0), MIN, None).is_err());
         assert!(set_all_keys((0, 3), MIN, None).is_err());
+    }
+
+    #[test]
+    fn steps_within_limits() {
+        assert_eq!(Travel(15).step(true), Travel(16));
+        assert_eq!(Travel(15).step(false), Travel(14));
+        assert_eq!((MIN.step(false), MAX.step(true)), (MIN, MAX));
     }
 
     #[test]
