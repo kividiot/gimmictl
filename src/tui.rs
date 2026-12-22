@@ -1,6 +1,8 @@
 //! The terminal app. The keyboard needs about half a second per command, so a worker thread
-//! talks to it while this one keeps drawing. What it looks like is in `look_a`.
+//! talks to it while this one keeps drawing. What it looks like is in `look_a` and
+//! `look_b`.
 mod look_a;
+mod look_b;
 
 use crate::{
     describe_actuation, describe_device, hex, info_queries, open_keyboard,
@@ -17,6 +19,7 @@ use ratatui::{
     crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
     layout::Rect,
     text::Line,
+    Frame,
 };
 use std::{
     sync::mpsc::{channel, Receiver, Sender, TryRecvError},
@@ -80,7 +83,26 @@ enum Update {
     Failed(String),
 }
 
-pub fn run(dry_run: bool, allow_untested: bool) -> Result<(), String> {
+/// How the app is drawn. Temporary, to compare two designs. To drop one: delete its file, this enum
+/// and the `--look` option.
+#[derive(Clone, Copy, Debug, PartialEq, clap::ValueEnum)]
+pub enum Look {
+    /// Keycaps
+    A,
+    /// Heads-up display
+    B,
+}
+
+impl Look {
+    fn draw(self, app: &App, frame: &mut Frame) {
+        match self {
+            Self::A => look_a::draw(app, frame),
+            Self::B => look_b::draw(app, frame),
+        }
+    }
+}
+
+pub fn run(dry_run: bool, allow_untested: bool, look: Look) -> Result<(), String> {
     let (requests, inbox) = channel();
     let (outbox, updates) = channel();
     let mut terminal = ratatui::try_init().map_err(|e| format!("cannot use the terminal: {e}"))?;
@@ -100,7 +122,7 @@ pub fn run(dry_run: bool, allow_untested: bool) -> Result<(), String> {
     // Other terminals would show the wrong colors.
     app.rgb = std::env::var("COLORTERM").is_ok_and(|v| v == "truecolor" || v == "24bit")
         && std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty());
-    let result = event_loop(&mut terminal, &mut app, &requests, &updates);
+    let result = event_loop(&mut terminal, look, &mut app, &requests, &updates);
     ratatui::restore();
     // Let a command that is under way finish, so the keyboard is not left half changed.
     drop(requests);
@@ -110,6 +132,7 @@ pub fn run(dry_run: bool, allow_untested: bool) -> Result<(), String> {
 
 fn event_loop(
     terminal: &mut ratatui::DefaultTerminal,
+    look: Look,
     app: &mut App,
     requests: &Sender<Request>,
     updates: &Receiver<Update>,
@@ -126,9 +149,7 @@ fn event_loop(
         if app.animate {
             app.time = app.clock;
         }
-        terminal
-            .draw(|frame| look_a::draw(app, frame))
-            .map_err(io)?;
+        terminal.draw(|frame| look.draw(app, frame)).map_err(io)?;
         if event::poll(TICK).map_err(io)? {
             if let Event::Key(key) = event::read().map_err(io)? {
                 if key.kind != KeyEventKind::Release {
@@ -879,15 +900,17 @@ mod tests {
     use super::*;
     use ratatui::{backend::TestBackend, Terminal};
 
+    const LOOKS: [Look; 2] = [Look::A, Look::B];
+
     fn press(app: &mut App, codes: &[KeyCode]) -> Option<Request> {
         codes
             .iter()
             .fold(None, |_, code| app.on_key((*code).into()))
     }
 
-    fn screen(app: &App, width: u16, height: u16) -> String {
+    fn screen(look: Look, app: &App, width: u16, height: u16) -> String {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-        terminal.draw(|f| look_a::draw(app, f)).unwrap();
+        terminal.draw(|f| look.draw(app, f)).unwrap();
         terminal.backend().to_string()
     }
 
@@ -1025,15 +1048,13 @@ mod tests {
         assert_eq!(sent, Some(Request::Actuation(mm("1.9"), Some(rapid))));
 
         app.on_update(Update::Actuated(2, mm("1.9"), Some(rapid)));
-        let text = screen(&app, 80, 24);
-        assert!(
-            text.contains("the keyboard has this") && text.contains("profile 3"),
-            "{text}"
-        );
+        for look in LOOKS {
+            assert_shows(look, &app, &["the keyboard has this", "profile 3"]);
+        }
         press(&mut app, &[Left]);
-        let text = screen(&app, 80, 24);
-        assert!(text.contains("not applied yet"), "{text}");
-        println!("{text}");
+        for look in LOOKS {
+            assert_shows(look, &app, &["not applied yet"]);
+        }
     }
 
     #[test]
@@ -1079,46 +1100,90 @@ mod tests {
         assert_eq!(seen.last(), Some(&start));
     }
 
+    fn assert_shows(look: Look, app: &App, parts: &[&str]) {
+        let text = screen(look, app, 80, 24);
+        for part in parts {
+            assert!(text.contains(part), "{look:?}: {part} missing in\n{text}");
+        }
+        println!("{text}");
+    }
+
     #[test]
     fn draws_every_screen_at_any_size() {
-        let mut app = App::new(true);
-        app.on_update(dry(&Request::Refresh));
-        for number in 0..SCREENS.len() {
-            app.screen = number;
-            for (w, h) in [(1, 1), (20, 5), (80, 24), (200, 60)] {
-                screen(&app, w, h);
+        for look in LOOKS {
+            for rgb in [true, false] {
+                let mut app = App::new(true);
+                app.rgb = rgb;
+                app.on_update(dry(&Request::Refresh));
+                for number in 0..SCREENS.len() {
+                    app.screen = number;
+                    for pane in [Pane::Tabs, Pane::Main, Pane::Settings] {
+                        app.pane = pane;
+                        for (w, h) in [
+                            (1, 1),
+                            (20, 5),
+                            (47, 12),
+                            (80, 24),
+                            (100, 32),
+                            (114, 40),
+                            (140, 45),
+                            (200, 60),
+                        ] {
+                            screen(look, &app, w, h);
+                        }
+                    }
+                }
             }
         }
-        app.screen = 0;
-        let text = screen(&app, 80, 24);
-        for part in [
-            "▶ solid",
-            "ff8800",
-            "dry run",
-            "not applied yet",
-            "Lighting › solid",
-        ] {
-            assert!(text.contains(part), "{part} missing in\n{text}");
+    }
+
+    #[test]
+    fn shows_what_matters_in_a_small_terminal() {
+        use KeyCode::*;
+        for look in LOOKS {
+            let mut app = App::new(true);
+            app.on_update(dry(&Request::Refresh));
+            let parts = [
+                "▶ solid",
+                "ff8800",
+                "dry run",
+                "not applied yet",
+                "Lighting › solid",
+            ];
+            assert_shows(look, &app, &parts);
+            press(&mut app, &[Char('3')]);
+            let parts = [
+                "▶ REGISTERS AT",
+                "2.0 mm",
+                "Enter  Apply",
+                "cannot read the current",
+            ];
+            assert_shows(look, &app, &parts);
+            press(&mut app, &[Char('1')]);
+
+            app.dry_run = false; // leaves more room
+            app.zone = ZoneArg::All;
+            let lighting = app.lighting().unwrap();
+            let stored = Stored::from(&lighting);
+            let now = OnKeyboard {
+                keys: stored,
+                sides: stored,
+            };
+            app.on_update(Update::Lit(1, lighting, app.zone, Some(now)));
+            assert_shows(look, &app, &["side lights follow the keys", "keys + sides"]);
+            app.zone = ZoneArg::Keys;
+            press(&mut app, &[Right]);
+            let parts = [
+                "▶ COLOR",
+                "profile 2",
+                "the keyboard has this",
+                "Lighting › Color",
+                "▇▇ ▇▇", // the preview
+            ];
+            assert_shows(look, &app, &parts);
+            press(&mut app, &[Char('2')]);
+            let parts = ["▶", "PROFILE 1", "PROFILE 2", "● active", "Switch to"];
+            assert_shows(look, &app, &parts);
         }
-        app.dry_run = false; // leaves more room
-        let lighting = app.lighting().unwrap();
-        let stored = Stored::from(&lighting);
-        let now = OnKeyboard {
-            keys: stored,
-            sides: stored,
-        };
-        app.on_update(Update::Lit(1, lighting, app.zone, Some(now)));
-        press(&mut app, &[KeyCode::Right]);
-        let text = screen(&app, 80, 24);
-        for part in [
-            "▶ COLOR",
-            "profile 2",
-            "the keyboard has this",
-            "Lighting › Color",
-        ] {
-            assert!(text.contains(part), "{part} missing in\n{text}");
-        }
-        assert!(text.contains("▇▇ ▇▇"), "no preview in\n{text}");
-        println!("{text}");
     }
 }

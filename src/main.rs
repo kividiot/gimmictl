@@ -48,6 +48,9 @@ struct Cli {
     /// Change settings on a model nobody has tested yet
     #[arg(long, global = true)]
     allow_untested: bool,
+    /// The design of the terminal app. Temporary, to compare two of them
+    #[arg(long, global = true, hide = true, value_enum, default_value = "a")]
+    look: tui::Look,
     /// Without a command, the terminal app opens
     #[command(subcommand)]
     command: Option<Command>,
@@ -159,7 +162,7 @@ fn main() -> ExitCode {
 fn run(cli: Cli) -> Result<(), String> {
     let Some(command) = &cli.command else {
         if stdin().is_terminal() && stdout().is_terminal() {
-            return tui::run(cli.dry_run, cli.allow_untested);
+            return tui::run(cli.dry_run, cli.allow_untested, cli.look);
         }
         Cli::command().print_help().map_err(|e| e.to_string())?;
         return Err("the terminal app needs a terminal; pass a command instead".into());
