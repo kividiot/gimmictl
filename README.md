@@ -50,11 +50,6 @@ flash and cannot report most of them back.
 Then replug the keyboard. The rule lets the logged-in user open the settings interface without
 root. Interfaces that carry keystrokes stay root-only.
 
-## Keyboard keeps disconnecting?
-
-Try another USB cable before blaming software. On the keyboard this was written for, a new cable
-appears to have stopped drops that happened 10 to 20 times an hour.
-
 ## License
 
 MIT, see [LICENSE](LICENSE). The protocol encoding is derived from
