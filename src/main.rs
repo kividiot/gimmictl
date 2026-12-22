@@ -5,12 +5,14 @@ use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use gimmictl::{
     actuation::{self, parse_rapid_trigger, parse_travel, RapidTrigger, Travel},
     device::{self, Found, Keyboard},
-    lighting::{parse_color, Lighting, Zone, EFFECTS},
+    lighting::{self, parse_color, Lighting, Stored, Zone, EFFECTS},
     models::{self, MODELS},
     protocol as p,
 };
 use std::{
-    io::{stdin, stdout, IsTerminal},
+    fs,
+    io::{stdin, stdout, IsTerminal, Write},
+    path::{Path, PathBuf},
     process::ExitCode,
     thread::sleep,
     time::{Duration, Instant},
@@ -23,6 +25,8 @@ Examples:
   gimmictl light --color ff8800                    Solid orange
   gimmictl light breathing --color 3060ff          Pulsing blue
   gimmictl light rainbow --zone sides              Rainbow on the side lights only
+  gimmictl save my-lights.txt                      Keep the lighting of this profile
+  gimmictl restore my-lights.txt                   Put it back
   gimmictl profile 2                               Switch to profile 2
   gimmictl actuation 1.5                           Keys register at 1.5 mm
   gimmictl actuation 1.5 --rapid-trigger 0.3       The same, with rapid trigger
@@ -51,8 +55,10 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Show model, firmware versions, active profile and sleep timer
+    /// Show the model, firmware versions and settings the keyboard can report
     Info,
+    /// Read stored settings as raw bytes; changes nothing (experimental)
+    Dump,
     /// List supported models
     Models,
     /// List lighting effects
@@ -81,6 +87,10 @@ enum Command {
         #[arg(long, value_name = "MM", value_parser = parse_rapid_trigger)]
         rapid_trigger: Option<RapidTrigger>,
     },
+    /// Save the lighting of the active profile to a new file (not colors painted on single keys)
+    Save { file: PathBuf },
+    /// Put saved lighting into the active profile
+    Restore { file: PathBuf },
     /// Set the lighting of the active profile
     Light {
         /// Effect name, see `gimmictl effects`
@@ -181,6 +191,9 @@ fn run(cli: Cli) -> Result<(), String> {
             Ok(())
         }
         Command::Info => info(&cli),
+        Command::Dump => dump(&cli),
+        Command::Save { file } => save(&cli, file),
+        Command::Restore { file } => restore(&cli, file),
         Command::Profile { number } => profile(&cli, number - 1),
         Command::Polling { hz } => polling(&cli, hz.parse().map_err(|_| "invalid polling rate")?),
         Command::Actuation {
@@ -308,7 +321,7 @@ fn describe_sleep(seconds: Option<u16>) -> String {
 type Show = fn(&p::Report) -> String;
 
 /// What the keyboard can report about itself, and how to read each reply.
-fn info_queries() -> [(&'static str, p::Report, Show); 5] {
+fn info_queries() -> [(&'static str, p::Report, Show); 8] {
     [
         (
             "main firmware",
@@ -326,6 +339,17 @@ fn info_queries() -> [(&'static str, p::Report, Show); 5] {
         }),
         ("sleep timer", p::get_sleep(), |r| {
             describe_sleep(p::parse_sleep(r))
+        }),
+        (
+            "actuation mode",
+            actuation::get_mode(),
+            actuation::parse_mode,
+        ),
+        ("key lighting", lighting::get_stored(Zone::Keys), |r| {
+            Stored::from_reply(Zone::Keys, r).map_or_else(|e| e, |s| s.to_string())
+        }),
+        ("side lighting", lighting::get_stored(Zone::Sides), |r| {
+            Stored::from_reply(Zone::Sides, r).map_or_else(|e| e, |s| s.to_string())
         }),
     ]
 }
@@ -383,6 +407,28 @@ fn info(cli: &Cli) -> Result<(), String> {
     Ok(())
 }
 
+fn dump(cli: &Cli) -> Result<(), String> {
+    let link = Link::open(cli, false)?;
+    let active = ("active profile (85)".to_string(), p::get_profile());
+    for (label, request) in std::iter::once(active).chain(p::experimental_queries()) {
+        match &link {
+            Link::Dry => show(&label, &request),
+            // The key tables come back without a command byte, so show whatever was answered.
+            Link::Real { keyboard, .. } => match keyboard.query_unchecked(&request) {
+                Ok(reply) => {
+                    println!("{label}");
+                    for row in reply.chunks(16) {
+                        let bytes: Vec<_> = row.iter().map(|b| format!("{b:02x}")).collect();
+                        println!("  {}", bytes.join(" "));
+                    }
+                }
+                Err(e) => println!("{label}\n  no answer ({e})"),
+            },
+        }
+    }
+    Ok(())
+}
+
 fn profile(cli: &Cli, profile: u8) -> Result<(), String> {
     let link = Link::open(cli, true)?;
     link.send("profile change", &p::set_profile(profile)?)?;
@@ -421,17 +467,56 @@ fn set_sleep(cli: &Cli, minutes: Option<u16>) -> Result<(), String> {
 }
 
 fn light(cli: &Cli, lighting: &Lighting, zone: ZoneArg) -> Result<(), String> {
+    let stored = Stored::from(lighting);
+    send_lighting(cli, zone.zones().iter().map(|z| (*z, stored)).collect())
+}
+
+/// Sends the lighting, then asks the keyboard what it has.
+fn send_lighting(cli: &Cli, wanted: Vec<(Zone, Stored)>) -> Result<(), String> {
     let link = Link::open(cli, true)?;
-    for zone in zone.zones() {
-        link.send(zone_label(*zone), &lighting.report(*zone))?;
+    for (zone, stored) in &wanted {
+        link.send(zone_label(*zone), &stored.report(*zone))?;
     }
-    if !cli.dry_run {
-        println!(
-            "sent '{}' (the keyboard cannot report its lighting back)",
-            lighting.effect.name
-        );
+    for (zone, wanted) in wanted {
+        let label = zone_label(zone);
+        let Some(reply) = link.query(label, &lighting::get_stored(zone))? else {
+            continue;
+        };
+        match Stored::from_reply(zone, &reply) {
+            Ok(now) if now.matches(&wanted) => println!("{label}: {now}"),
+            Ok(now) => println!("{label}: sent {wanted}, but the keyboard reports {now}"),
+            Err(e) => println!("{label}: sent {wanted}, not confirmed ({e})"),
+        }
     }
     Ok(())
+}
+
+fn save(cli: &Cli, path: &Path) -> Result<(), String> {
+    let link = Link::open(cli, false)?;
+    let read = |zone| {
+        link.query(zone_label(zone), &lighting::get_stored(zone))?
+            .map(|reply| Stored::from_reply(zone, &reply))
+            .transpose()
+    };
+    let (Some(keys), Some(sides)) = (read(Zone::Keys)?, read(Zone::Sides)?) else {
+        return Ok(()); // dry run
+    };
+    // Never overwrites: the file may be the only copy of someone's lighting.
+    fs::File::create_new(path)
+        .and_then(|mut f| f.write_all(lighting::to_file(&keys, &sides).as_bytes()))
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    println!(
+        "saved to {}\n  keys:  {keys}\n  sides: {sides}",
+        path.display()
+    );
+    Ok(())
+}
+
+fn restore(cli: &Cli, path: &Path) -> Result<(), String> {
+    let error = |e: String| format!("{}: {e}", path.display());
+    let text = fs::read_to_string(path).map_err(|e| error(e.to_string()))?;
+    let (keys, sides) = lighting::from_file(&text).map_err(error)?;
+    send_lighting(cli, vec![(Zone::Keys, keys), (Zone::Sides, sides)])
 }
 
 fn describe_actuation(point: Travel, rapid: Option<RapidTrigger>) -> String {
@@ -460,7 +545,7 @@ fn set_actuation(cli: &Cli, point: Travel, rapid: Option<RapidTrigger>) -> Resul
             active.1 + 1,
             describe_actuation(point, rapid)
         );
-        println!("The keyboard cannot report this back, so press some keys to check.");
+        println!("gimmictl cannot read the values back, so press some keys to check.");
     }
     Ok(())
 }
@@ -514,7 +599,7 @@ mod tests {
             .lines()
             .filter_map(|l| l.strip_prefix("  gimmictl "))
             .collect();
-        assert_eq!(examples.len(), 9);
+        assert_eq!(examples.len(), 11);
         for line in examples {
             let command = line.split("  ").next().unwrap();
             let cli = Cli::try_parse_from(format!("gimmictl {command}").split_whitespace())

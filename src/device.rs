@@ -149,15 +149,21 @@ impl Keyboard {
     }
 
     pub fn query(&self, report: &Report) -> Result<Report, String> {
+        let reply = self.query_unchecked(report)?;
+        if reply[0] != report[0] {
+            return Err(format!(
+                "reply is for command {:02x}, expected {:02x}",
+                reply[0], report[0]
+            ));
+        }
+        Ok(reply)
+    }
+
+    /// For commands whose reply does not start with the command they answer.
+    pub fn query_unchecked(&self, report: &Report) -> Result<Report, String> {
         self.send(report)?;
         let mut wire = [0; WIRE_LEN];
         self.ioctl(HIDIOCGFEATURE, &mut wire)?;
-        if wire[1] != report[0] {
-            return Err(format!(
-                "reply is for command {:02x}, expected {:02x}",
-                wire[1], report[0]
-            ));
-        }
         let mut reply = [0; 64];
         reply.copy_from_slice(&wire[1..]);
         Ok(reply)

@@ -77,6 +77,25 @@ pub fn set_sleep(minutes: Option<u16>) -> Result<Report, String> {
     Ok(r)
 }
 
+/// Queries found in RF firmware 200 that the official app never sends. They only copy stored
+/// settings into the reply. What they return is not confirmed on a keyboard yet.
+pub fn experimental_queries() -> Vec<(String, Report)> {
+    let mut queries = vec![
+        ("polling (84)".into(), command(&[0x84])),
+        ("key lighting (87)".into(), command(&[0x87])),
+        ("side lighting (88)".into(), command(&[0x88])),
+        ("actuation mode (9d)".into(), command(&[0x9d])),
+    ];
+    // One byte per key, 64 keys per page.
+    for table in 0..4 {
+        for page in 0..2 {
+            let label = format!("key table {table} page {page} (e5)");
+            queries.push((label, command(&[0xe5, table, 1, page])));
+        }
+    }
+    queries
+}
+
 /// Seconds until the keyboard sleeps over USB; `None` is never.
 pub fn parse_sleep(r: &Report) -> Option<u16> {
     match u16::from_le_bytes([r[9], r[10]]) {
@@ -165,6 +184,20 @@ mod tests {
         assert_eq!(parse_sleep(&reply), None);
         reply[9..11].copy_from_slice(&[44, 1]);
         assert_eq!(parse_sleep(&reply), Some(300));
+    }
+
+    #[test]
+    fn experimental_queries_only_read() {
+        for (label, report) in experimental_queries() {
+            assert!(
+                [0x84, 0x87, 0x88, 0x9d, 0xe5].contains(&report[0]),
+                "{label}"
+            );
+        }
+        assert_eq!(
+            experimental_queries()[7].1,
+            expected(&[0xe5, 1, 1, 1, 0, 0, 0, 23])
+        );
     }
 
     #[test]

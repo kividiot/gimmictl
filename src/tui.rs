@@ -7,7 +7,8 @@ use crate::{
 };
 use gimmictl::{
     actuation::{self, RapidTrigger, Travel},
-    lighting::{parse_color, Effect, Lighting, EFFECTS},
+    device::Keyboard,
+    lighting::{self, parse_color, Effect, Lighting, Stored, Zone, EFFECTS},
     protocol as p,
 };
 use ratatui::{
@@ -61,11 +62,12 @@ enum Update {
     Info {
         rows: Vec<Row>,
         profile: Option<u8>,
+        lighting: Option<OnKeyboard>,
     },
-    /// `profile` is 0-based.
-    Profile(u8),
-    /// The profile the lighting was stored in, and what was sent.
-    Lit(u8, Lighting, ZoneArg),
+    /// The profile, 0-based, and its lighting.
+    Profile(u8, Option<OnKeyboard>),
+    /// The profile the lighting was stored in, what was sent, and what the keyboard has now.
+    Lit(u8, Lighting, ZoneArg, Option<OnKeyboard>),
     /// The same for actuation.
     Actuated(u8, Travel, Option<RapidTrigger>),
     /// What a dry run would have sent.
@@ -140,6 +142,35 @@ fn event_loop(
     }
 }
 
+/// What the keyboard reports for the active profile.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct OnKeyboard {
+    keys: Stored,
+    sides: Stored,
+}
+
+impl OnKeyboard {
+    /// `None` if the firmware does not report it.
+    fn read(keyboard: &Keyboard) -> Result<Option<Self>, String> {
+        let read = |zone| {
+            keyboard
+                .query(&lighting::get_stored(zone))
+                .map(|reply| Stored::from_reply(zone, &reply).ok())
+        };
+        Ok(read(Zone::Keys)?
+            .zip(read(Zone::Sides)?)
+            .map(|(keys, sides)| Self { keys, sides }))
+    }
+
+    fn has(&self, lighting: &Lighting, zone: ZoneArg) -> bool {
+        let wanted = Stored::from(lighting);
+        zone.zones().iter().all(|zone| match zone {
+            Zone::Keys => self.keys.matches(&wanted),
+            Zone::Sides => self.sides.matches(&wanted),
+        })
+    }
+}
+
 /// Runs on the worker thread. Opens the keyboard each time, so replugging it is no problem.
 fn handle(request: &Request, allow_untested: bool) -> Result<Update, String> {
     let (found, keyboard) = open_keyboard(allow_untested, *request != Request::Refresh)?;
@@ -149,6 +180,7 @@ fn handle(request: &Request, allow_untested: bool) -> Result<Update, String> {
             let mut rows = Vec::from(describe_device(&found));
             let mut profile = None;
             let mut answers = 0;
+            let (mut keys, mut sides) = (None, None);
             for (label, query, show) in &info_queries() {
                 rows.push((
                     label,
@@ -157,6 +189,10 @@ fn handle(request: &Request, allow_untested: bool) -> Result<Update, String> {
                             answers += 1;
                             if *query == p::get_profile() {
                                 profile = p::parse_profile(&reply).ok();
+                            } else if *query == lighting::get_stored(Zone::Keys) {
+                                keys = Stored::from_reply(Zone::Keys, &reply).ok();
+                            } else if *query == lighting::get_stored(Zone::Sides) {
+                                sides = Stored::from_reply(Zone::Sides, &reply).ok();
                             }
                             show(&reply)
                         }
@@ -167,7 +203,14 @@ fn handle(request: &Request, allow_untested: bool) -> Result<Update, String> {
             if answers == 0 {
                 return Err("the keyboard did not answer".into());
             }
-            Ok(Update::Info { rows, profile })
+            let lighting = keys
+                .zip(sides)
+                .map(|(keys, sides)| OnKeyboard { keys, sides });
+            Ok(Update::Info {
+                rows,
+                profile,
+                lighting,
+            })
         }
         Request::Profile(wanted) => {
             keyboard.send(&p::set_profile(*wanted)?)?;
@@ -175,7 +218,7 @@ fn handle(request: &Request, allow_untested: bool) -> Result<Update, String> {
             if now != *wanted {
                 return Err(format!("the keyboard stayed on profile {}", now + 1));
             }
-            Ok(Update::Profile(now))
+            Ok(Update::Profile(now, OnKeyboard::read(&keyboard)?))
         }
         Request::Light(lighting, zone) => {
             // Ask first: the profile can also be switched on the keyboard itself.
@@ -183,7 +226,8 @@ fn handle(request: &Request, allow_untested: bool) -> Result<Update, String> {
             for zone in zone.zones() {
                 keyboard.send(&lighting.report(*zone))?;
             }
-            Ok(Update::Lit(profile, lighting.clone(), *zone))
+            let now = OnKeyboard::read(&keyboard)?;
+            Ok(Update::Lit(profile, lighting.clone(), *zone, now))
         }
         Request::Actuation(point, rapid) => {
             let active = p::parse_profile_and_layer(&keyboard.query(&p::get_profile())?)?;
@@ -204,6 +248,7 @@ fn dry(request: &Request) -> Update {
             Ok(report) => vec![line("profile change", &report), query],
             Err(e) => return Update::Failed(e),
         },
+        // Reading the result back is left out here.
         Request::Light(lighting, zone) => std::iter::once(query)
             .chain(
                 zone.zones()
@@ -295,14 +340,14 @@ struct App {
     selected_profile: u8,
     active_profile: Option<u8>,
     rows: Vec<Row>,
-    /// Lighting set by this run, per profile. The keyboard cannot report it.
-    lit: [Option<(Lighting, ZoneArg)>; 3],
+    /// The lighting of the active profile.
+    on_keyboard: Option<OnKeyboard>,
     /// Index into `TRAVEL_ROWS`.
     travel_row: usize,
     point: Travel,
     rapid_on: bool,
     rapid: RapidTrigger,
-    /// Actuation set by this run, per profile. The keyboard cannot report it.
+    /// Actuation set by this run, per profile. This tool cannot read it back.
     actuated: [Option<(Travel, Option<RapidTrigger>)>; 3],
     /// Seconds since the start; `time` stands still while animations are off.
     clock: f32,
@@ -360,7 +405,7 @@ impl App {
             selected_profile: 0,
             active_profile: None,
             rows: Vec::new(),
-            lit: [None, None, None],
+            on_keyboard: None,
             travel_row: 0,
             point: Travel::DEFAULT,
             rapid_on: false,
@@ -388,21 +433,39 @@ impl App {
         self.busy = false;
         self.failed = false;
         self.status = match update {
-            Update::Info { rows, profile } => {
+            Update::Info {
+                rows,
+                profile,
+                lighting,
+            } => {
+                self.show_lighting(lighting);
                 self.rows = rows;
                 self.active_profile = profile;
                 self.selected_profile = profile.unwrap_or(self.selected_profile);
                 Vec::new()
             }
-            Update::Profile(n) => {
+            Update::Profile(n, lighting) => {
+                self.show_lighting(lighting);
                 self.active_profile = Some(n);
                 vec![format!("✓ profile {} is active", n + 1)]
             }
-            Update::Lit(n, lighting, zone) => {
+            Update::Lit(n, lighting, zone, now) => {
                 self.active_profile = Some(n);
+                self.on_keyboard = now;
                 let what = describe(&lighting, zone);
-                self.lit[n as usize] = Some((lighting, zone));
-                vec![format!("✓ sent {what}, stored in profile {}", n + 1)]
+                match now {
+                    Some(now) if now.has(&lighting, zone) => {
+                        vec![format!("✓ {what} is stored in profile {}", n + 1)]
+                    }
+                    Some(now) => {
+                        self.failed = true;
+                        vec![
+                            format!("sent {what}, but the keyboard reports"),
+                            format!("keys: {}; sides: {}", now.keys, now.sides),
+                        ]
+                    }
+                    None => vec![format!("sent {what} to profile {}, not confirmed", n + 1)],
+                }
             }
             Update::Actuated(n, point, rapid) => {
                 self.active_profile = Some(n);
@@ -416,6 +479,40 @@ impl App {
                 vec![format!("error: {e}")]
             }
         };
+    }
+
+    /// Shows what the keyboard has, but keeps choices that were not applied yet.
+    fn show_lighting(&mut self, now: Option<OnKeyboard>) {
+        let first = self.rows.is_empty();
+        let unchanged = first || self.is_applied();
+        self.on_keyboard = now;
+        let Some(now) = now.filter(|_| unchanged) else {
+            return;
+        };
+        let Some(keys) = now.keys.lighting() else {
+            return;
+        };
+        self.effect = EFFECTS
+            .iter()
+            .position(|e| e == keys.effect)
+            .unwrap_or(self.effect);
+        self.multicolor = keys.color.is_none();
+        self.color = keys.color.unwrap_or(self.color);
+        self.speed = keys.speed;
+        self.brightness = keys.brightness;
+        // Leave side lights with their own look alone, unless asked.
+        self.zone = if now.sides.matches(&now.keys) {
+            ZoneArg::All
+        } else {
+            ZoneArg::Keys
+        };
+    }
+
+    /// Whether the keyboard already has the lighting on screen.
+    fn is_applied(&self) -> bool {
+        self.on_keyboard
+            .zip(self.lighting().ok())
+            .is_some_and(|(now, lighting)| now.has(&lighting, self.zone))
     }
 
     /// Returns what to ask the keyboard, if anything. Only Enter changes the keyboard.
@@ -837,11 +934,7 @@ impl App {
             })
             .collect();
 
-        let last = self
-            .active_profile
-            .and_then(|n| self.lit[n as usize].as_ref());
-        let current = self.lighting().ok().map(|l| (l, self.zone));
-        lines.extend(self.apply_lines(last.is_some() && last == current.as_ref(), "lighting"));
+        lines.extend(self.apply_lines(self.is_applied(), "lighting"));
         let mut block = self.pane_block("Settings", Pane::Settings);
         let inner = block.inner(right);
         let effect = self.effect();
@@ -886,7 +979,7 @@ impl App {
         let (style, note) = if sent {
             (
                 Style::new().dim(),
-                "✓ this is what the keyboard was sent last".green(),
+                format!("✓ the keyboard has this {what}").green(),
             )
         } else {
             (
@@ -929,7 +1022,7 @@ impl App {
             [
                 "  Lower registers sooner, higher needs a deeper press.",
                 "  Rapid trigger releases and presses again on small movements.",
-                "  Applies to all keys. The keyboard cannot report what it has now.",
+                "  Applies to all keys. Shows defaults: gimmictl cannot read the current values.",
             ]
             .map(|text| Line::from(text).dim()),
         );
@@ -1095,6 +1188,53 @@ mod tests {
     }
 
     #[test]
+    fn starts_from_what_the_keyboard_has() {
+        let stored = |l: &Lighting| Stored::from(l);
+        let blue = light("breathing", Some([0, 0, 255]), 30);
+        let rainbow = light("rainbow", None, 50);
+        let info = |keys, sides| Update::Info {
+            rows: vec![("model", "x".into())],
+            profile: Some(1),
+            lighting: Some(OnKeyboard {
+                keys: stored(keys),
+                sides: stored(sides),
+            }),
+        };
+        let mut app = App::new(false);
+        app.on_update(info(&blue, &rainbow));
+        assert_eq!(
+            (app.lighting().unwrap(), app.zone),
+            (blue.clone(), ZoneArg::Keys)
+        );
+        assert!(app.is_applied());
+
+        // Follows the keyboard to another profile, unless something was changed on screen.
+        let on = |l: &Lighting| {
+            Some(OnKeyboard {
+                keys: stored(l),
+                sides: stored(l),
+            })
+        };
+        app.on_update(Update::Profile(2, on(&rainbow)));
+        assert_eq!(
+            (app.lighting().unwrap(), app.zone),
+            (rainbow.clone(), ZoneArg::All)
+        );
+        press(&mut app, &[KeyCode::Right, KeyCode::Down, KeyCode::Right]);
+        let edited = app.lighting().unwrap();
+        assert!(!app.is_applied());
+        app.on_update(Update::Profile(1, on(&blue)));
+        assert_eq!(app.lighting().unwrap(), edited);
+
+        // The keyboard has the last word.
+        app.on_update(Update::Lit(1, edited, ZoneArg::All, on(&blue)));
+        assert!(app.failed && !app.is_applied());
+        let edited = app.lighting().unwrap();
+        app.on_update(Update::Lit(1, edited, ZoneArg::All, None));
+        assert!(!app.failed && app.status[0].contains("not confirmed"));
+    }
+
+    #[test]
     fn builds_the_chosen_actuation() {
         use KeyCode::*;
         let mm = |s| actuation::parse_travel(s).unwrap();
@@ -1109,7 +1249,7 @@ mod tests {
         app.on_update(Update::Actuated(2, mm("1.9"), Some(rapid)));
         let text = screen(&app, 80, 24);
         assert!(
-            text.contains("sent last") && text.contains("profile 3"),
+            text.contains("the keyboard has this") && text.contains("profile 3"),
             "{text}"
         );
         press(&mut app, &[Left]);
@@ -1183,10 +1323,21 @@ mod tests {
             assert!(text.contains(part), "{part} missing in\n{text}");
         }
         app.dry_run = false; // leaves more room
-        app.on_update(Update::Lit(1, app.lighting().unwrap(), app.zone));
+        let lighting = app.lighting().unwrap();
+        let stored = Stored::from(&lighting);
+        let now = OnKeyboard {
+            keys: stored,
+            sides: stored,
+        };
+        app.on_update(Update::Lit(1, lighting, app.zone, Some(now)));
         press(&mut app, &[KeyCode::Right]);
         let text = screen(&app, 80, 24);
-        for part in ["▶ Color", "profile 2", "sent last", "Lighting › Color"] {
+        for part in [
+            "▶ Color",
+            "profile 2",
+            "the keyboard has this",
+            "Lighting › Color",
+        ] {
             assert!(text.contains(part), "{part} missing in\n{text}");
         }
         assert!(text.contains("▇▇ ▇▇"), "no preview in\n{text}");

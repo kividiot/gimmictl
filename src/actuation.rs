@@ -90,6 +90,21 @@ pub fn use_custom() -> Report {
     command(&[0x1d, 3])
 }
 
+/// Asks whether the active profile uses its own actuation or a preset.
+pub fn get_mode() -> Report {
+    command(&[0x9d])
+}
+
+pub fn parse_mode(reply: &Report) -> String {
+    if reply[..8] == get_mode()[..8] {
+        return "not reported by this firmware".into();
+    }
+    match reply[1] {
+        3 => "custom".into(),
+        n => format!("built-in preset ({n})"),
+    }
+}
+
 /// Sets every key in one layer of one profile. Both are 0-based.
 pub fn set_all_keys(
     (profile, layer): (u8, u8),
@@ -141,6 +156,16 @@ mod tests {
         );
         assert!(set_all_keys((3, 0), MIN, None).is_err());
         assert!(set_all_keys((0, 3), MIN, None).is_err());
+    }
+
+    #[test]
+    fn reads_the_mode() {
+        let mut reply = [0; 64];
+        reply[..2].copy_from_slice(&[0x9d, 3]);
+        assert_eq!(parse_mode(&reply), "custom");
+        reply[1] = 0;
+        assert_eq!(parse_mode(&reply), "built-in preset (0)");
+        assert_eq!(parse_mode(&get_mode()), "not reported by this firmware");
     }
 
     #[test]

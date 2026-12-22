@@ -12,6 +12,8 @@ command:
 
     gimmictl info
     gimmictl profile 2
+    gimmictl save my-lights.txt
+    gimmictl restore my-lights.txt
     gimmictl light --color ff8800
     gimmictl light breathing --color 3060ff --speed 30
     gimmictl actuation 1.5 --rapid-trigger 0.3
@@ -32,6 +34,8 @@ Early. "Tried" means on one keyboard, a GMMK 3 HE 75% ISO (`342d:e3f3`).
 | `profile` | Yes |
 | Terminal app | Yes |
 | `light` | Yes: 14 of the 19 effects seen so far, on keys and side lights, stored per profile |
+| `save`, `restore` | Not yet, dry run only |
+| `dump` | Yes. Its key tables (`e5`) only echo on RF firmware 100; 200 should answer |
 | `sleep` | No: the keyboard answers but does not store the timer (main firmware 103, RF 100, LED 100) |
 | `actuation` | Yes, with and without `--rapid-trigger`, judged by feel; stored per profile |
 | `polling` | Sent and accepted, but the effect is not confirmed |
@@ -40,7 +44,7 @@ The other GMMK 3 HE and PRO HE models use the same protocol but are untested, so
 settings needs `--allow-untested`. Keyboards without HE use other protocols and are not supported yet.
 
 There are no firmware updates, calibration or factory reset. The keyboard stores settings in
-flash and cannot report most of them back.
+flash. It can report its lighting, profile and actuation mode, but not everything else.
 
 Tried it on another model or firmware? Please
 [report how it went](https://github.com/kividiot/gimmictl/issues/new?template=report.yml), also if
