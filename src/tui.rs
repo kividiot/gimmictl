@@ -400,7 +400,7 @@ impl App {
             multicolor: false,
             speed: 50,
             brightness: 100,
-            zone: ZoneArg::All,
+            zone: ZoneArg::Keys,
             typing: None,
             selected_profile: 0,
             active_profile: None,
@@ -500,12 +500,7 @@ impl App {
         self.color = keys.color.unwrap_or(self.color);
         self.speed = keys.speed;
         self.brightness = keys.brightness;
-        // Leave side lights with their own look alone, unless asked.
-        self.zone = if now.sides.matches(&now.keys) {
-            ZoneArg::All
-        } else {
-            ZoneArg::Keys
-        };
+        self.zone = ZoneArg::Keys;
     }
 
     /// Whether the keyboard already has the lighting on screen.
@@ -934,6 +929,13 @@ impl App {
             })
             .collect();
 
+        if self.zone != ZoneArg::Keys {
+            lines.push(
+                "  On the 75% ISO, side lights follow the keys instead."
+                    .dim()
+                    .into(),
+            );
+        }
         lines.extend(self.apply_lines(self.is_applied(), "lighting"));
         let mut block = self.pane_block("Settings", Pane::Settings);
         let inner = block.inner(right);
@@ -1171,7 +1173,7 @@ mod tests {
         let sent = press(&mut app, &[Enter]);
         assert_eq!(
             sent,
-            Some(Request::Light(light("solid", orange, 50), ZoneArg::All))
+            Some(Request::Light(light("solid", orange, 50), ZoneArg::Keys))
         );
         // One effect up is breathing; one row down is speed, two more the zone.
         let sent = press(
@@ -1182,7 +1184,7 @@ mod tests {
             sent,
             Some(Request::Light(
                 light("breathing", orange, 55),
-                ZoneArg::Keys
+                ZoneArg::Sides
             ))
         );
     }
@@ -1218,7 +1220,7 @@ mod tests {
         app.on_update(Update::Profile(2, on(&rainbow)));
         assert_eq!(
             (app.lighting().unwrap(), app.zone),
-            (rainbow.clone(), ZoneArg::All)
+            (rainbow.clone(), ZoneArg::Keys)
         );
         press(&mut app, &[KeyCode::Right, KeyCode::Down, KeyCode::Right]);
         let edited = app.lighting().unwrap();

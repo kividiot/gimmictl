@@ -24,7 +24,7 @@ Examples:
   gimmictl info                                    What is connected, and its firmware
   gimmictl light --color ff8800                    Solid orange
   gimmictl light breathing --color 3060ff          Pulsing blue
-  gimmictl light rainbow --zone sides              Rainbow on the side lights only
+  gimmictl light rainbow --zone keys               Rainbow, leaving the side setting alone
   gimmictl save my-lights.txt                      Keep the lighting of this profile
   gimmictl restore my-lights.txt                   Put it back
   gimmictl profile 2                               Switch to profile 2
@@ -105,7 +105,7 @@ enum Command {
         /// Brightness in percent
         #[arg(long, default_value_t = 100)]
         brightness: u8,
-        /// Which lights to change
+        /// Which lights to change; on the 75% ISO, side lights follow the keys whatever is set
         #[arg(long, value_enum, default_value = "all")]
         zone: ZoneArg,
     },

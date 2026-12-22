@@ -9,7 +9,8 @@ type Rgb = [f32; 3];
 /// Columns per key unit. A 75% board is 16 units wide.
 const UNIT: f32 = 3.0;
 const UNITS: f32 = 16.0;
-/// One column of side light and one of space at each end.
+/// One column of side light and one of space at each end. The side lights follow the keys, as seen
+/// on a GMMK 3 HE 75% ISO: their own setting is stored but shows nothing there.
 const SIDE: u16 = 2;
 pub const WIDTH: u16 = (UNIT * UNITS) as u16 + 2 * SIDE;
 pub const HEIGHT: u16 = ROWS.len() as u16;
@@ -185,9 +186,8 @@ impl Preview<'_> {
         if area.width < WIDTH || area.height < HEIGHT {
             return;
         }
-        let keys = self.zone != ZoneArg::Sides;
-        let sides = self.zone != ZoneArg::Keys;
-        let mut put = |x: u16, y: u16, symbol, lit: bool, at: f32| {
+        let lit = self.zone != ZoneArg::Sides;
+        let mut put = |x: u16, y: u16, symbol, at: f32| {
             let down = y as f32 / (HEIGHT - 1) as f32;
             let color = if lit { self.color_at(at, down) } else { UNLIT };
             buf[(area.x + x, area.y + y)]
@@ -195,15 +195,15 @@ impl Preview<'_> {
                 .set_fg(to_color(color));
         };
         for (y, row) in (0..).zip(ROWS) {
-            put(0, y, "┃", sides, 0.0);
-            put(WIDTH - 1, y, "┃", sides, 1.0);
+            put(0, y, "┃", 0.0);
+            put(WIDTH - 1, y, "┃", 1.0);
             let mut left = 0.0;
             for &(count, units) in row {
                 for _ in 0..count {
                     let right = left + units;
                     let (from, to) = ((left * UNIT).round() as u16, (right * UNIT).round() as u16);
                     for x in from..to - 1 {
-                        put(SIDE + x, y, "▇", keys, (left + right) / 2.0 / UNITS);
+                        put(SIDE + x, y, "▇", (left + right) / 2.0 / UNITS);
                     }
                     left = right;
                 }
@@ -337,13 +337,21 @@ mod tests {
         assert_eq!(preview("off").color_at(0.5, 0.5), UNLIT);
 
         let area = Rect::new(0, 0, WIDTH, HEIGHT);
-        let mut buf = Buffer::empty(area);
-        Preview {
-            zone: ZoneArg::Sides,
-            ..red
+        let red = Color::Rgb(255, 0, 0);
+        for (zone, expected) in [
+            (ZoneArg::All, red),
+            (ZoneArg::Keys, red),
+            (ZoneArg::Sides, to_color(UNLIT)),
+        ] {
+            let mut buf = Buffer::empty(area);
+            Preview {
+                color: Some([255, 0, 0]),
+                zone,
+                ..preview("solid")
+            }
+            .draw(area, &mut buf);
+            assert_eq!(buf[(0, 0)].fg, expected);
+            assert_eq!(buf[(SIDE, 0)].fg, expected);
         }
-        .draw(area, &mut buf);
-        assert_eq!(buf[(0, 0)].fg, Color::Rgb(255, 0, 0));
-        assert_eq!(buf[(SIDE, 0)].fg, to_color(UNLIT));
     }
 }
