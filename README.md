@@ -32,7 +32,7 @@ Early. "Tried" means on one keyboard, a GMMK 3 HE 75% ISO (`342d:e3f3`).
 |---|---|
 | `info` | Yes |
 | `profile` | Yes |
-| Terminal app | Yes |
+| Terminal app | Yes, except applying from the Actuation screen |
 | `light` | Yes: 14 of the 19 effects seen so far, stored per profile. The side lights follow the keys and turn red with caps lock; their own setting is stored but has no visible effect |
 | `save`, `restore` | Yes |
 | `dump` | Yes. Its key tables (`e5`) only echo on RF firmware 100; 200 should answer |
