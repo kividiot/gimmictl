@@ -1,0 +1,12 @@
+[package]
+name = "gimmictl"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/kividiot/gimmictl"
+description = "Unofficial Linux command-line tool for GMMK keyboards"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+libc = "0.2"
+ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }

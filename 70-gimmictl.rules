@@ -1,0 +1,6 @@
+# Let the logged-in user open the settings interface (02) of supported keyboards.
+# The interfaces that carry keystrokes stay root-only.
+# Two steps, because udev cannot match two different parent devices in one rule.
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="342d", ATTRS{idProduct}=="e3d7|e3d8|e3d9|e3da|e3db|e3dc|e3dd|e3de|e3df|e3ec|e3ed|e3ee|e3ef|e3f0|e3f1|e3f2|e3f3|e3f4", ENV{GIMMICTL}="1"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="3794", ATTRS{idProduct}=="b300|b301|b302|b303|b304|b305|b306|b307|b308|b310|b311|b312|b313|b315|b317|b319|b31a|b31b|b320|b321|b322|b323|b324|b325|b326|b327|b328|b330|b331|b332|b333|b335|b337|b339|b33a|b33b", ENV{GIMMICTL}="1"
+SUBSYSTEM=="hidraw", ENV{GIMMICTL}=="1", ATTRS{bInterfaceNumber}=="02", TAG+="uaccess"

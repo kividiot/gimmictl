@@ -1,0 +1,487 @@
+mod preview;
+mod tui;
+
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
+use gimmictl::{
+    device::{self, Found, Keyboard},
+    lighting::{parse_color, Lighting, Zone, EFFECTS},
+    models::{self, MODELS},
+    protocol as p,
+};
+use std::{
+    io::{stdin, stdout, IsTerminal},
+    process::ExitCode,
+    thread::sleep,
+    time::{Duration, Instant},
+};
+
+const HELP: &str = "\
+Examples:
+  gimmictl                                         Open the terminal app
+  gimmictl info                                    What is connected, and its firmware
+  gimmictl light --color ff8800                    Solid orange
+  gimmictl light breathing --color 3060ff          Pulsing blue
+  gimmictl light rainbow --zone sides              Rainbow on the side lights only
+  gimmictl profile 2                               Switch to profile 2
+  gimmictl --dry-run light --color ff8800          Show the bytes, send nothing
+
+Run `gimmictl help <command>` for the options of one command.
+Not affiliated with or endorsed by Glorious.";
+
+/// Unofficial Linux command-line tool for GMMK keyboards
+#[derive(Parser)]
+#[command(version, after_help = HELP)]
+struct Cli {
+    /// Print what would be sent, without looking for or opening a keyboard
+    #[arg(long, global = true)]
+    dry_run: bool,
+    /// Also print the bytes exchanged with the keyboard
+    #[arg(long, short, global = true)]
+    verbose: bool,
+    /// Change settings on a model nobody has tested yet
+    #[arg(long, global = true)]
+    allow_untested: bool,
+    /// Without a command, the terminal app opens
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Show model, firmware versions, active profile and sleep timer
+    Info,
+    /// List supported models
+    Models,
+    /// List lighting effects
+    Effects,
+    /// Switch to a profile
+    Profile {
+        #[arg(value_parser = clap::value_parser!(u8).range(1..=3))]
+        number: u8,
+    },
+    /// Set the polling rate of the active profile, in Hz
+    Polling {
+        #[arg(value_parser = ["8000", "4000", "2000", "1000", "500", "250", "125"])]
+        hz: String,
+    },
+    /// Set when the lights go to sleep: minutes, or "never" (wired models only)
+    Sleep {
+        #[arg(value_parser = parse_minutes)]
+        minutes: Minutes,
+    },
+    /// Set the lighting of the active profile
+    Light {
+        /// Effect name, see `gimmictl effects`
+        #[arg(default_value = "solid")]
+        effect: String,
+        /// Color such as ff8800; without it, effects are multicolored
+        #[arg(long, value_parser = parse_color)]
+        color: Option<[u8; 3]>,
+        /// Animation speed in percent
+        #[arg(long, default_value_t = 50)]
+        speed: u8,
+        /// Brightness in percent
+        #[arg(long, default_value_t = 100)]
+        brightness: u8,
+        /// Which lights to change
+        #[arg(long, value_enum, default_value = "all")]
+        zone: ZoneArg,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, ValueEnum)]
+enum ZoneArg {
+    All,
+    Keys,
+    Sides,
+}
+
+impl ZoneArg {
+    fn zones(self) -> &'static [Zone] {
+        match self {
+            Self::All => &[Zone::Keys, Zone::Sides],
+            Self::Keys => &[Zone::Keys],
+            Self::Sides => &[Zone::Sides],
+        }
+    }
+}
+
+fn zone_label(zone: Zone) -> &'static str {
+    match zone {
+        Zone::Keys => "key lighting",
+        Zone::Sides => "side lighting",
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Minutes(Option<u16>);
+
+fn parse_minutes(s: &str) -> Result<Minutes, String> {
+    let minutes = match s {
+        "never" => None,
+        _ => Some(s.parse().map_err(|_| "expected minutes or never")?),
+    };
+    p::set_sleep(minutes).map(|_| Minutes(minutes))
+}
+
+fn main() -> ExitCode {
+    match run(Cli::parse()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(cli: Cli) -> Result<(), String> {
+    let Some(command) = &cli.command else {
+        if stdin().is_terminal() && stdout().is_terminal() {
+            return tui::run(cli.dry_run, cli.allow_untested);
+        }
+        Cli::command().print_help().map_err(|e| e.to_string())?;
+        return Err("the terminal app needs a terminal; pass a command instead".into());
+    };
+    match command {
+        Command::Models => {
+            for m in &MODELS {
+                let ids = m.ids.map(|id| {
+                    format!(
+                        "{:04x}:{:04x}{}",
+                        id.0,
+                        id.1,
+                        if models::is_tested(id) { "*" } else { "" }
+                    )
+                });
+                println!("{:<34}{}", m.name, ids.join("  "));
+            }
+            println!("\n* tested; the others are read-only unless you pass --allow-untested");
+            Ok(())
+        }
+        Command::Effects => {
+            for e in &EFFECTS {
+                println!(
+                    "{:<20}{}",
+                    e.name,
+                    if e.takes_color { "--color" } else { "" }
+                );
+            }
+            Ok(())
+        }
+        Command::Info => info(&cli),
+        Command::Profile { number } => profile(&cli, number - 1),
+        Command::Polling { hz } => polling(&cli, hz.parse().map_err(|_| "invalid polling rate")?),
+        Command::Sleep { minutes } => set_sleep(&cli, minutes.0),
+        Command::Light {
+            effect,
+            color,
+            speed,
+            brightness,
+            zone,
+        } => {
+            let lighting = Lighting::new(effect, *color, *speed, *brightness)?;
+            light(&cli, &lighting, *zone)
+        }
+    }
+}
+
+/// Refuses to open an untested model for writing unless that was asked for.
+fn open_keyboard(allow_untested: bool, writes: bool) -> Result<(Found, Keyboard), String> {
+    let found = device::find()?;
+    if writes && !allow_untested && !models::is_tested(found.id) {
+        return Err(format!(
+            "nobody has tested changing settings on the {} ({:04x}:{:04x}) yet; \
+             pass --allow-untested to try it",
+            found.model.name, found.id.0, found.id.1
+        ));
+    }
+    let keyboard = found.open()?;
+    Ok((found, keyboard))
+}
+
+/// The keyboard, or a stand-in that prints the bytes instead.
+enum Link {
+    Dry,
+    Real {
+        found: Found,
+        keyboard: Keyboard,
+        verbose: bool,
+    },
+}
+
+impl Link {
+    fn open(cli: &Cli, writes: bool) -> Result<Self, String> {
+        if cli.dry_run {
+            return Ok(Self::Dry);
+        }
+        let (found, keyboard) = open_keyboard(cli.allow_untested, writes)?;
+        Ok(Self::Real {
+            found,
+            keyboard,
+            verbose: cli.verbose,
+        })
+    }
+
+    fn send(&self, label: &str, report: &p::Report) -> Result<(), String> {
+        match self {
+            Self::Dry => {
+                show(label, report);
+                Ok(())
+            }
+            Self::Real {
+                keyboard, verbose, ..
+            } => {
+                if *verbose {
+                    eprintln!("> {label}: {}", hex(report));
+                }
+                keyboard.send(report)
+            }
+        }
+    }
+
+    /// `None` in a dry run.
+    fn query(&self, label: &str, report: &p::Report) -> Result<Option<p::Report>, String> {
+        match self {
+            Self::Dry => {
+                show(label, report);
+                Ok(None)
+            }
+            Self::Real {
+                keyboard, verbose, ..
+            } => {
+                if *verbose {
+                    eprintln!("> {label}: {}", hex(report));
+                }
+                let reply = keyboard.query(report)?;
+                if *verbose {
+                    eprintln!("< {label}: {}", hex(&reply));
+                }
+                Ok(Some(reply))
+            }
+        }
+    }
+}
+
+/// All 65 bytes on the wire, with the zeros at the end counted instead of printed.
+fn hex(report: &p::Report) -> String {
+    let wire = device::to_wire(report);
+    let used = wire.iter().rposition(|b| *b != 0).map_or(1, |i| i + 1);
+    let hex: Vec<String> = wire[..used].iter().map(|b| format!("{b:02x}")).collect();
+    format!("{} (then {} zero bytes)", hex.join(" "), wire.len() - used)
+}
+
+fn show(label: &str, report: &p::Report) {
+    println!("would send {label}: {}", hex(report));
+}
+
+fn describe_interval(interval: &str) -> String {
+    match p::rate_for_interval(interval) {
+        Some(hz) => format!("{interval} ({hz} Hz)"),
+        None => interval.into(),
+    }
+}
+
+fn describe_sleep(seconds: Option<u16>) -> String {
+    match seconds {
+        None => "never".into(),
+        Some(s) if s % 60 == 0 => format!("{} min", s / 60),
+        Some(s) => format!("{s} s"),
+    }
+}
+
+type Show = fn(&p::Report) -> String;
+
+/// What the keyboard can report about itself, and how to read each reply.
+fn info_queries() -> [(&'static str, p::Report, Show); 5] {
+    [
+        (
+            "main firmware",
+            p::get_firmware(p::FW_KEYBOARD),
+            p::parse_firmware,
+        ),
+        ("RF firmware", p::get_firmware(p::FW_RF), p::parse_firmware),
+        (
+            "LED firmware",
+            p::get_firmware(p::FW_LED),
+            p::parse_firmware,
+        ),
+        ("active profile", p::get_profile(), |r| {
+            p::parse_profile(r).map_or_else(|e| e, |n| (n + 1).to_string())
+        }),
+        ("sleep timer", p::get_sleep(), |r| {
+            describe_sleep(p::parse_sleep(r))
+        }),
+    ]
+}
+
+fn describe_device(found: &Found) -> [(&'static str, String); 3] {
+    let tested = if models::is_tested(found.id) {
+        ""
+    } else {
+        ", untested"
+    };
+    [
+        (
+            "model",
+            format!(
+                "{} ({:04x}:{:04x}{tested})",
+                found.model.name, found.id.0, found.id.1
+            ),
+        ),
+        (
+            "connection",
+            format!("{}, USB port {}", found.node.display(), found.port()),
+        ),
+        (
+            "advertised poll",
+            found
+                .interval()
+                .map_or("unknown".into(), |i| describe_interval(&i)),
+        ),
+    ]
+}
+
+fn info(cli: &Cli) -> Result<(), String> {
+    let link = Link::open(cli, false)?;
+    if let Link::Real { found, .. } = &link {
+        for (label, value) in describe_device(found) {
+            println!("{:<17}{value}", format!("{label}:"));
+        }
+    }
+    // One part not answering must not hide the rest: the LED firmware was seen to go quiet
+    // after a polling change until the keyboard was replugged.
+    let mut answers = 0;
+    for (label, request, show) in &info_queries() {
+        match link.query(label, request) {
+            Ok(None) => answers += 1,
+            Ok(Some(reply)) => {
+                answers += 1;
+                println!("{:<17}{}", format!("{label}:"), show(&reply));
+            }
+            Err(e) => println!("{:<17}no answer ({e})", format!("{label}:")),
+        }
+    }
+    if answers == 0 {
+        return Err("the keyboard did not answer".into());
+    }
+    Ok(())
+}
+
+fn profile(cli: &Cli, profile: u8) -> Result<(), String> {
+    let link = Link::open(cli, true)?;
+    link.send("profile change", &p::set_profile(profile)?)?;
+    if let Some(reply) = link.query("active profile query", &p::get_profile())? {
+        let active = p::parse_profile(&reply)?;
+        if active != profile {
+            return Err(format!("the keyboard stayed on profile {}", active + 1));
+        }
+        println!("profile {} is active", profile + 1);
+    }
+    Ok(())
+}
+
+fn set_sleep(cli: &Cli, minutes: Option<u16>) -> Result<(), String> {
+    let link = Link::open(cli, true)?;
+    if let Link::Real { found, .. } = &link {
+        if found.model.wireless {
+            return Err("sleep is not supported on wireless models yet: \
+                        it would turn off their battery-saving timers"
+                .into());
+        }
+    }
+    link.send("sleep timer", &p::set_sleep(minutes)?)?;
+    if let Some(reply) = link.query("sleep timer query", &p::get_sleep())? {
+        let actual = p::parse_sleep(&reply);
+        if actual != minutes.map(|m| m * 60) {
+            return Err(format!(
+                "the keyboard did not store the timer, it still reports {}; \
+                 its firmware may be too old to support this",
+                describe_sleep(actual)
+            ));
+        }
+        println!("sleep timer: {}", describe_sleep(actual));
+    }
+    Ok(())
+}
+
+fn light(cli: &Cli, lighting: &Lighting, zone: ZoneArg) -> Result<(), String> {
+    let link = Link::open(cli, true)?;
+    for zone in zone.zones() {
+        link.send(zone_label(*zone), &lighting.report(*zone))?;
+    }
+    if !cli.dry_run {
+        println!(
+            "sent '{}' (the keyboard cannot report its lighting back)",
+            lighting.effect.name
+        );
+    }
+    Ok(())
+}
+
+fn polling(cli: &Cli, hz: u16) -> Result<(), String> {
+    let link = Link::open(cli, true)?;
+    let profile = match link.query("active profile query", &p::get_profile())? {
+        Some(reply) => p::parse_profile(&reply)?,
+        None => {
+            println!("(assuming the keyboard answers profile 1)");
+            0
+        }
+    };
+    link.send("polling rate", &p::set_polling(profile, hz)?)?;
+    let Link::Real { found, .. } = &link else {
+        return Ok(());
+    };
+    println!("sent {hz} Hz for profile {}", profile + 1);
+
+    // Only a change in the advertised interval proves anything. The keyboard may reconnect to
+    // apply it, so look it up again each time.
+    let before = found.interval()?;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while p::rate_for_interval(&before) != Some(hz) && Instant::now() < deadline {
+        if let Ok(now) = device::find().and_then(|f| f.interval()) {
+            if p::rate_for_interval(&now) == Some(hz) {
+                println!(
+                    "confirmed: the keyboard now advertises {}",
+                    describe_interval(&now)
+                );
+                return Ok(());
+            }
+        }
+        sleep(Duration::from_millis(250));
+    }
+    println!(
+        "not confirmed: the keyboard advertises {}, which may not reflect the setting",
+        describe_interval(&before)
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn help_examples_are_valid() {
+        Cli::command().debug_assert();
+        let examples: Vec<_> = HELP
+            .lines()
+            .filter_map(|l| l.strip_prefix("  gimmictl "))
+            .collect();
+        assert_eq!(examples.len(), 7);
+        for line in examples {
+            let command = line.split("  ").next().unwrap();
+            let cli = Cli::try_parse_from(format!("gimmictl {command}").split_whitespace())
+                .unwrap_or_else(|e| panic!("{command}: {e}"));
+            if let Some(Command::Light {
+                effect,
+                color,
+                speed,
+                brightness,
+                ..
+            }) = cli.command
+            {
+                Lighting::new(&effect, color, speed, brightness).unwrap();
+            }
+        }
+    }
+}

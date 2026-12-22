@@ -1,0 +1,62 @@
+# gimmictl
+
+An unofficial Linux command-line tool for GMMK keyboards. It currently supports the GMMK 3 HE and
+PRO HE; other models are welcome. Not affiliated with, endorsed by or supported by Glorious.
+
+The name is GMMK read aloud, "gimmick": an ingenious or novel device. Plus "ctl", because Linux.
+
+Run `gimmictl` on its own for a terminal app with lighting, profiles and device information.
+Nothing changes on the keyboard until you press Enter. In terminals with 24-bit color it also
+previews the lighting, as an impression only; `a` stops the animation. Everything also works as a
+command:
+
+    gimmictl info
+    gimmictl profile 2
+    gimmictl light --color ff8800
+    gimmictl light breathing --color 3060ff --speed 30
+    gimmictl sleep 10
+    gimmictl polling 1000
+
+Add `--dry-run` to any command that talks to the keyboard to print the bytes instead of sending
+them, or `--verbose` to see what is exchanged, which helps in bug reports. `gimmictl models` and
+`gimmictl effects` list what is supported.
+
+## Status
+
+Early. "Tried" means on one keyboard, a GMMK 3 HE 75% ISO (`342d:e3f3`).
+
+| Command | Tried on a keyboard |
+|---|---|
+| `info` | Yes |
+| `profile` | Yes |
+| Terminal app | Yes |
+| `light` | Yes: 14 of the 19 effects seen so far, on keys and side lights, stored per profile |
+| `sleep` | No: the keyboard answers but does not store the timer (main firmware 103, RF 100, LED 100) |
+| `polling` | Sent and accepted, but the effect is not confirmed |
+
+The other GMMK 3 HE and PRO HE models use the same protocol but are untested, so changing their
+settings needs `--allow-untested`. Keyboards without HE use other protocols and are not supported yet.
+
+There are no firmware updates, calibration or factory reset. The keyboard stores settings in
+flash and cannot report most of them back.
+
+## Install
+
+    cargo build --release
+    sudo install -m 0755 target/release/gimmictl /usr/local/bin/
+    sudo install -m 0644 70-gimmictl.rules /etc/udev/rules.d/
+    sudo udevadm control --reload-rules
+
+Then replug the keyboard. The rule lets the logged-in user open the settings interface without
+root. Interfaces that carry keystrokes stay root-only.
+
+## Keyboard keeps disconnecting?
+
+Try another USB cable before blaming software. On the keyboard this was written for, a new cable
+appears to have stopped drops that happened 10 to 20 times an hour.
+
+## License
+
+MIT, see [LICENSE](LICENSE). The protocol encoding is derived from
+[inglorious-core-linux](https://github.com/tg5ee/inglorious-core-linux), also MIT, see
+[its license](licenses/inglorious-core-linux.txt).
