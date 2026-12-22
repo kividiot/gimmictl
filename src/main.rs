@@ -3,6 +3,7 @@ mod tui;
 
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use gimmictl::{
+    actuation::{self, parse_rapid_trigger, parse_travel, RapidTrigger, Travel},
     device::{self, Found, Keyboard},
     lighting::{parse_color, Lighting, Zone, EFFECTS},
     models::{self, MODELS},
@@ -23,6 +24,8 @@ Examples:
   gimmictl light breathing --color 3060ff          Pulsing blue
   gimmictl light rainbow --zone sides              Rainbow on the side lights only
   gimmictl profile 2                               Switch to profile 2
+  gimmictl actuation 1.5                           Keys register at 1.5 mm
+  gimmictl actuation 1.5 --rapid-trigger 0.3       The same, with rapid trigger
   gimmictl --dry-run light --color ff8800          Show the bytes, send nothing
 
 Run `gimmictl help <command>` for the options of one command.
@@ -68,6 +71,15 @@ enum Command {
     Sleep {
         #[arg(value_parser = parse_minutes)]
         minutes: Minutes,
+    },
+    /// Set how far keys go down before they register, for all keys in the active profile
+    Actuation {
+        /// Millimetres, 0.2 to 3.7
+        #[arg(value_parser = parse_travel)]
+        point: Travel,
+        /// Release and press again on small movements: millimetres, or press,release
+        #[arg(long, value_name = "MM", value_parser = parse_rapid_trigger)]
+        rapid_trigger: Option<RapidTrigger>,
     },
     /// Set the lighting of the active profile
     Light {
@@ -171,6 +183,10 @@ fn run(cli: Cli) -> Result<(), String> {
         Command::Info => info(&cli),
         Command::Profile { number } => profile(&cli, number - 1),
         Command::Polling { hz } => polling(&cli, hz.parse().map_err(|_| "invalid polling rate")?),
+        Command::Actuation {
+            point,
+            rapid_trigger,
+        } => set_actuation(&cli, *point, *rapid_trigger),
         Command::Sleep { minutes } => set_sleep(&cli, minutes.0),
         Command::Light {
             effect,
@@ -418,6 +434,35 @@ fn light(cli: &Cli, lighting: &Lighting, zone: ZoneArg) -> Result<(), String> {
     Ok(())
 }
 
+fn set_actuation(cli: &Cli, point: Travel, rapid: Option<RapidTrigger>) -> Result<(), String> {
+    let link = Link::open(cli, true)?;
+    let active = match link.query("active profile query", &p::get_profile())? {
+        Some(reply) => p::parse_profile_and_layer(&reply)?,
+        None => {
+            println!("(assuming the keyboard answers profile 1, layer 1)");
+            (0, 0)
+        }
+    };
+    let report = actuation::set_all_keys(active, point, rapid)?;
+    link.send("custom actuation", &actuation::use_custom())?;
+    link.send("actuation", &report)?;
+    if !cli.dry_run {
+        let rapid = rapid.map_or("off".into(), |r| {
+            format!("{} press, {} release", r.press, r.release)
+        });
+        println!(
+            "sent to profile {}, layer {}: actuation {point}, rapid trigger {rapid}",
+            active.0 + 1,
+            active.1 + 1
+        );
+        println!(
+            "The keyboard cannot report this back, and may return to a built-in preset when you \
+             switch profile. Run the command again if it does."
+        );
+    }
+    Ok(())
+}
+
 fn polling(cli: &Cli, hz: u16) -> Result<(), String> {
     let link = Link::open(cli, true)?;
     let profile = match link.query("active profile query", &p::get_profile())? {
@@ -467,7 +512,7 @@ mod tests {
             .lines()
             .filter_map(|l| l.strip_prefix("  gimmictl "))
             .collect();
-        assert_eq!(examples.len(), 7);
+        assert_eq!(examples.len(), 9);
         for line in examples {
             let command = line.split("  ").next().unwrap();
             let cli = Cli::try_parse_from(format!("gimmictl {command}").split_whitespace())

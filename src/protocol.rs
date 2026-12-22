@@ -33,7 +33,7 @@ pub(crate) fn seal(mut r: Report, at: usize) -> Report {
     r
 }
 
-fn command(bytes: &[u8]) -> Report {
+pub(crate) fn command(bytes: &[u8]) -> Report {
     let mut r = [0; 64];
     r[..bytes.len()].copy_from_slice(bytes);
     seal(r, 7)
@@ -103,10 +103,15 @@ pub fn parse_firmware(r: &Report) -> String {
 
 /// Returns the 0-based active profile.
 pub fn parse_profile(r: &Report) -> Result<u8, String> {
+    parse_profile_and_layer(r).map(|(profile, _)| profile)
+}
+
+/// Both are 0-based.
+pub fn parse_profile_and_layer(r: &Report) -> Result<(u8, u8), String> {
     if r[1] > 2 || r[2] > 2 {
         return Err(format!("unexpected profile reply {:02x?}", &r[..8]));
     }
-    Ok(r[1])
+    Ok((r[1], r[2]))
 }
 
 pub fn rate_for_interval(interval: &str) -> Option<u16> {
@@ -174,6 +179,7 @@ mod tests {
     fn parses_replies() {
         assert_eq!(parse_firmware(&expected(&[240, 0x04, 0x01])), "104");
         assert_eq!(parse_profile(&expected(&[133, 2, 1])), Ok(2));
+        assert_eq!(parse_profile_and_layer(&expected(&[133, 2, 1])), Ok((2, 1)));
         assert_eq!(rate_for_interval("125us"), Some(8000));
         assert_eq!(rate_for_interval("1ms"), Some(1000));
     }
