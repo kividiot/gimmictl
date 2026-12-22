@@ -1,6 +1,6 @@
 # Maintainer: Kalle Kiviaho <kalle.kiviaho@gmail.com>
 pkgname=gimmictl
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
 pkgdesc="Unofficial command-line tool and terminal app for GMMK keyboards"
 arch=('x86_64')
@@ -9,7 +9,7 @@ license=('MIT')
 depends=('gcc-libs' 'glibc')
 makedepends=('cargo')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('f0236f6372f37abc845fc35023ee6d5fc79c86869deb0ce67866178b85a56062')
+sha256sums=('33ff4462ea095b6839439ff37086cd93d022a05bb706dfefc27e024d6f616eaf')
 
 prepare() {
   cd "$pkgname-$pkgver"
