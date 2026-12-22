@@ -54,6 +54,16 @@ everything worked.
 Then replug the keyboard. The rule lets the logged-in user open the settings interface without
 root. Interfaces that carry keystrokes stay root-only.
 
+## Disclaimer
+
+This is an unofficial project. Glorious, GMMK and Glorious CORE are names or trademarks of their
+respective owner, and are used here only to say which keyboards the tool works with.
+
+gimmictl changes settings stored in your keyboard, using commands worked out without the
+manufacturer's help. It can overwrite settings that can't be read back or restored, and it might
+not behave the same on models nobody has tested. Use it at your own risk. It comes without any
+warranty, see [LICENSE](LICENSE).
+
 ## License
 
 MIT, see [LICENSE](LICENSE). The protocol encoding is derived from
