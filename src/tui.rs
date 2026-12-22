@@ -1,8 +1,10 @@
 //! The terminal app. The keyboard needs about half a second per command, so a worker thread
-//! talks to it while this one keeps drawing.
+//! talks to it while this one keeps drawing. What it looks like is in `look_a`.
+mod look_a;
+
 use crate::{
     describe_actuation, describe_device, hex, info_queries, open_keyboard,
-    preview::{self, Preview},
+    preview::{Preview, Scale, SCALES},
     zone_label, ZoneArg,
 };
 use gimmictl::{
@@ -13,11 +15,8 @@ use gimmictl::{
 };
 use ratatui::{
     crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
-    layout::{Constraint, Layout, Rect},
-    style::{Color, Modifier, Style, Stylize},
-    text::{Line, Span},
-    widgets::{Block, BorderType, List, ListItem, ListState, Paragraph, Tabs, Wrap},
-    Frame,
+    layout::Rect,
+    text::Line,
 };
 use std::{
     sync::mpsc::{channel, Receiver, Sender, TryRecvError},
@@ -25,17 +24,23 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Where the user is: a filled bar in this style, and borders in its color.
-const ACCENT: Color = Color::Cyan;
-const HERE: Style = Style::new()
-    .fg(Color::Black)
-    .bg(ACCENT)
-    .add_modifier(Modifier::BOLD);
 const SPINNER: [&str; 4] = ["◐", "◓", "◑", "◒"];
 const TICK: Duration = Duration::from_millis(50);
 const STEP: u8 = 5;
 const SCREENS: [&str; 4] = ["Lighting", "Profiles", "Actuation", "Device"];
 const TRAVEL_ROWS: [&str; 4] = ["Registers at", "Rapid trigger", "  Press", "  Release"];
+const SIDES_NOTE: &str = "On the 75% ISO, side lights follow the keys instead.";
+const NEEDS_RAPID: &str = "turn on rapid trigger first";
+/// The first one matters most, in case there is no room for all.
+const TRAVEL_NOTES: [&str; 3] = [
+    "Applies to all keys. Shows defaults: gimmictl cannot read the current values.",
+    "Lower registers sooner, higher needs a deeper press.",
+    "Rapid trigger releases and presses again on small movements.",
+];
+const DRY_RUN_NOTE: &str = "dry run, nothing is sent";
+const NO_DEVICE_NOTE: &str = "Nothing read from a keyboard yet.";
+const DEVICE_NOTE: &str =
+    "Polling rate and sleep timer: see `gimmictl help polling` and `help sleep`.";
 const PALETTE: [[u8; 3]; 9] = [
     [0xff, 0xff, 0xff],
     [0xff, 0x00, 0x00],
@@ -121,7 +126,9 @@ fn event_loop(
         if app.animate {
             app.time = app.clock;
         }
-        terminal.draw(|frame| app.draw(frame)).map_err(io)?;
+        terminal
+            .draw(|frame| look_a::draw(app, frame))
+            .map_err(io)?;
         if event::poll(TICK).map_err(io)? {
             if let Event::Key(key) = event::read().map_err(io)? {
                 if key.kind != KeyEventKind::Release {
@@ -361,27 +368,31 @@ struct App {
     quit: bool,
 }
 
-/// A row with a value that ←→ change, highlighted if the user is on it.
-fn setting_line(label: &str, value: Vec<Span<'static>>, here: bool) -> Line<'static> {
-    let (marker, style) = if here {
-        ("▶", HERE)
-    } else {
-        (" ", Style::new())
+/// Something Enter does, and whether the keyboard already has it.
+struct Action {
+    button: String,
+    done: bool,
+    /// Starts with ✓ if `done`, otherwise with ●.
+    note: String,
+}
+
+enum Mood {
+    Fine,
+    Busy,
+    Failed,
+}
+
+/// The tallest rows, from 3 lines down to 1, for which everything fits.
+fn tallest(room: Rect, build: impl Fn(u16) -> Vec<Line<'static>>) -> Vec<Line<'static>> {
+    let fits = |lines: &Vec<Line>| {
+        lines.len() <= room.height as usize
+            && lines.iter().all(|line| line.width() <= room.width as usize)
     };
-    let arrow = |a: &'static str| {
-        if here {
-            a.fg(ACCENT).bold()
-        } else {
-            " ".repeat(a.chars().count()).into()
-        }
-    };
-    let mut line = Line::from(vec![
-        Span::styled(format!("{marker} {label:<13}"), style),
-        arrow(" ◀ "),
-    ]);
-    line.extend(value);
-    line.push_span(arrow(" ▶"));
-    line
+    (2..=3)
+        .rev()
+        .map(&build)
+        .find(fits)
+        .unwrap_or_else(|| build(1))
 }
 
 impl App {
@@ -713,144 +724,122 @@ impl App {
         }
     }
 
-    /// A box that stands out when the user is in it.
-    fn pane_block(&self, title: &str, pane: Pane) -> Block<'static> {
-        if self.pane == pane {
-            Block::bordered()
-                .border_type(BorderType::Thick)
-                .border_style(ACCENT)
-                .title(Span::styled(format!(" {title} "), HERE))
-        } else {
-            Block::bordered()
-                .border_style(Color::DarkGray)
-                .title(format!(" {title} "))
+    // What the screens say. The look decides where and how.
+
+    fn profile_text(&self) -> String {
+        match self.active_profile {
+            Some(n) => format!("profile {}", n + 1),
+            None => "profile unknown".into(),
         }
     }
 
-    /// Lets a rainbow flow around the box the user is in.
-    fn paint_border(&self, frame: &mut Frame, area: Rect, pane: Pane) {
-        if self.pane != pane || !self.rgb {
-            return;
-        }
-        let area = area.intersection(frame.area());
-        let buf = frame.buffer_mut();
-        for at in area.positions() {
-            let cell = &mut buf[at];
-            if matches!(cell.symbol(), "━" | "┃" | "┏" | "┓" | "┗" | "┛") {
-                // Rows are about twice as tall as columns are wide.
-                let along = (at.x - area.x) + 2 * (at.y - area.y);
-                cell.set_fg(preview::rainbow(along as f32 / 60.0, self.time));
-            }
-        }
-    }
-
-    fn logo(&self) -> Line<'static> {
-        let letters = " gimmictl ".chars().zip(0u8..).map(|(c, i)| {
-            let color = if self.rgb {
-                preview::rainbow(i as f32 / 10.0, self.time)
+    fn apply(&self, done: bool, what: &str) -> Action {
+        Action {
+            button: match self.active_profile {
+                Some(n) => format!("Enter  Apply to profile {}", n + 1),
+                None => "Enter  Apply to the active profile".into(),
+            },
+            done,
+            note: if done {
+                format!("✓ the keyboard has this {what}")
             } else {
-                ACCENT
-            };
-            Span::styled(c.to_string(), Style::new().fg(color).bold())
-        });
-        Line::from_iter(letters)
-    }
-
-    /// Selected rows keep a marker when the user is elsewhere, but lose the bar.
-    fn row_style(&self, pane: Pane) -> Style {
-        if self.pane == pane {
-            HERE
-        } else {
-            Style::new().bold()
+                format!("● not applied yet, replaces the {what} there now")
+            },
         }
     }
 
-    fn draw(&self, frame: &mut Frame) {
-        let [tabs, body, status, keys] = Layout::vertical([
-            Constraint::Length(3),
-            Constraint::Min(6),
-            // A dry run lists every report here.
-            Constraint::Length(if self.dry_run { 8 } else { 4 }),
-            Constraint::Length(1),
-        ])
-        .areas(frame.area());
+    fn apply_lighting(&self) -> Action {
+        self.apply(self.is_applied(), "lighting")
+    }
 
-        let profile = match self.active_profile {
-            Some(n) => format!(" profile {} ", n + 1),
-            None => " profile unknown ".into(),
-        };
-        let mut block = Block::bordered().border_style(Color::DarkGray);
-        if self.pane == Pane::Tabs {
-            block = block.border_type(BorderType::Thick).border_style(ACCENT);
-        }
-        block = block.title(self.logo());
-        if self.dry_run {
-            block = block.title(" dry run, nothing is sent ".yellow());
-        }
-        let tab_style = if self.pane == Pane::Tabs {
-            HERE
-        } else {
-            Style::new().fg(ACCENT).bold().underlined()
-        };
-        frame.render_widget(
-            Tabs::new(
-                SCREENS
-                    .iter()
-                    .zip(1..)
-                    .map(|(name, n)| format!(" {n} {name} ")),
-            )
-            .select(self.screen)
-            .highlight_style(tab_style)
-            .divider("")
-            .block(block.title_top(Line::from(profile).bold().right_aligned())),
-            tabs,
-        );
-        self.paint_border(frame, tabs, Pane::Tabs);
-        match self.screen {
-            0 => self.draw_lighting(frame, body),
-            1 => self.draw_profiles(frame, body),
-            2 => self.draw_actuation(frame, body),
-            _ => self.draw_device(frame, body),
-        }
+    fn apply_actuation(&self) -> Action {
+        let sent = self.active_profile.and_then(|n| self.actuated[n as usize]);
+        self.apply(sent == Some(self.actuation()), "actuation")
+    }
 
-        let (title, style) = if self.busy {
+    fn switch_profile(&self) -> Action {
+        let chosen = self.selected_profile;
+        Action {
+            button: format!("Enter  Switch to profile {}", chosen + 1),
+            done: self.active_profile == Some(chosen),
+            note: match self.active_profile {
+                Some(n) if n == chosen => "✓ this profile is active".into(),
+                Some(n) => format!("● profile {} is active now", n + 1),
+                None => "● the active profile is not known".into(),
+            },
+        }
+    }
+
+    /// The color setting in words, if it is not one color.
+    fn color_text(&self) -> String {
+        match (&self.typing, self.effective_color()) {
+            (Some(text), _) => format!("#{text}_"),
+            (_, Some(color)) => hex_color(color),
+            _ if self.effect().takes_color => "multicolored".into(),
+            _ => "chosen by the effect".into(),
+        }
+    }
+
+    fn status_title(&self) -> (String, Mood) {
+        if self.busy {
             let spinner = SPINNER[(self.clock * 8.0) as usize % SPINNER.len()];
-            (
-                format!(" {spinner} Talking to the keyboard "),
-                Color::Yellow,
-            )
+            (format!("{spinner} TALKING TO THE KEYBOARD"), Mood::Busy)
         } else if self.failed {
-            (" Problem ".into(), Color::Red)
+            ("PROBLEM".into(), Mood::Failed)
         } else {
-            (" Status ".into(), Color::Green)
-        };
-        let border = if self.busy || self.failed {
-            style
-        } else {
-            Color::DarkGray
-        };
-        frame.render_widget(
-            Paragraph::new(self.status.join("\n"))
-                .style(style)
-                .wrap(Wrap { trim: true })
-                .block(Block::bordered().border_style(border).title(title)),
-            status,
-        );
-        frame.render_widget(self.footer(), keys);
+            ("STATUS".into(), Mood::Fine)
+        }
     }
 
-    /// Where the user is, then what the keys do there.
-    fn footer(&self) -> Line<'static> {
-        let mut place = vec![SCREENS[self.screen].to_string()];
-        match (self.pane, self.screen) {
-            (Pane::Tabs, _) => place.insert(0, "Screens".into()),
-            (Pane::Settings, _) => place.push(SETTINGS[self.setting].name().into()),
-            (Pane::Main, 0) => place.push(self.effect().name.into()),
-            (Pane::Main, 1) => place.push(format!("Profile {}", self.selected_profile + 1)),
-            (Pane::Main, 2) => place.push(TRAVEL_ROWS[self.travel_row].trim().into()),
-            _ => {}
+    fn preview(&self) -> Preview<'static> {
+        Preview {
+            effect: self.effect().name,
+            color: self.effective_color(),
+            speed: self.speed,
+            brightness: self.brightness,
+            zone: self.zone,
+            time: self.time,
         }
-        let keys: &[(&str, &str)] = match (self.pane, self.screen) {
+    }
+
+    /// The tallest settings that leave room for the preview, but a large preview comes first.
+    fn fit_preview(
+        &self,
+        room: Rect,
+        build: impl Fn(u16) -> Vec<Line<'static>>,
+    ) -> (Vec<Line<'static>>, Option<Scale>) {
+        [(3, true), (2, true), (2, false), (1, false)]
+            .into_iter()
+            // Other terminals would show the wrong colors.
+            .filter(|_| self.rgb)
+            .find_map(|(height, large)| {
+                let lines = build(height);
+                let scale = SCALES.into_iter().find(|s| {
+                    s.is_large() == large
+                        && s.width() < room.width
+                        && s.height() as usize + lines.len() <= room.height as usize
+                })?;
+                Some((lines, Some(scale)))
+            })
+            .unwrap_or_else(|| (tallest(room, build), None))
+    }
+
+    /// Where the user is.
+    fn place(&self) -> String {
+        let screen = SCREENS[self.screen];
+        match (self.pane, self.screen) {
+            (Pane::Tabs, _) => format!("Screens › {screen}"),
+            (Pane::Settings, _) => format!("{screen} › {}", SETTINGS[self.setting].name()),
+            (Pane::Main, 0) => format!("{screen} › {}", self.effect().name),
+            (Pane::Main, 1) => format!("{screen} › Profile {}", self.selected_profile + 1),
+            (Pane::Main, 2) => format!("{screen} › {}", TRAVEL_ROWS[self.travel_row].trim()),
+            _ => screen.into(),
+        }
+    }
+
+    /// What the keys do there.
+    fn hints(&self) -> &'static [(&'static str, &'static str)] {
+        match (self.pane, self.screen) {
             _ if self.typing.is_some() => &[
                 ("0-9 a-f", "type color"),
                 ("Enter", "ok"),
@@ -881,220 +870,7 @@ impl App {
                 ("q", "quit"),
             ],
             _ => &[("r", "refresh"), ("Esc", "back"), ("q", "quit")],
-        };
-        let mut line = Line::from(Span::styled(format!(" {} ", place.join(" › ")), HERE));
-        for (key, what) in keys {
-            line.push_span("  ");
-            line.push_span(key.fg(ACCENT).bold());
-            line.push_span(format!(" {what}"));
         }
-        line
-    }
-
-    fn draw_lighting(&self, frame: &mut Frame, area: Rect) {
-        let [left, right] =
-            Layout::horizontal([Constraint::Length(24), Constraint::Min(30)]).areas(area);
-        let mut state = ListState::default().with_selected(Some(self.effect));
-        frame.render_stateful_widget(
-            List::new(EFFECTS.iter().map(|e| e.name))
-                .highlight_symbol("▶ ")
-                .highlight_style(self.row_style(Pane::Main))
-                .block(self.pane_block("Effect", Pane::Main)),
-            left,
-            &mut state,
-        );
-        self.paint_border(frame, left, Pane::Main);
-
-        let bar = |percent: u8| {
-            let filled = percent as usize / 5;
-            format!(
-                "{}{} {percent:>3}%",
-                "█".repeat(filled),
-                "░".repeat(20 - filled)
-            )
-            .into()
-        };
-        let mut lines: Vec<Line> = SETTINGS
-            .iter()
-            .enumerate()
-            .map(|(i, setting)| {
-                let value: Vec<Span> = match setting {
-                    Setting::Color => self.color_spans(),
-                    Setting::Speed => vec![bar(self.speed)],
-                    Setting::Brightness => vec![bar(self.brightness)],
-                    Setting::Zone => vec![zone_name(self.zone).into()],
-                };
-                let here = self.pane == Pane::Settings && i == self.setting;
-                setting_line(setting.name(), value, here)
-            })
-            .collect();
-
-        if self.zone != ZoneArg::Keys {
-            lines.push(
-                "  On the 75% ISO, side lights follow the keys instead."
-                    .dim()
-                    .into(),
-            );
-        }
-        lines.extend(self.apply_lines(self.is_applied(), "lighting"));
-        let mut block = self.pane_block("Settings", Pane::Settings);
-        let inner = block.inner(right);
-        let effect = self.effect();
-        let room = self.rgb
-            && inner.width > preview::WIDTH
-            && inner.height as usize > lines.len() + preview::HEIGHT as usize;
-        if room {
-            block = block.title_bottom(preview::caption(effect.name));
-        }
-        frame.render_widget(
-            Paragraph::new(lines)
-                .wrap(Wrap { trim: false })
-                .block(block),
-            right,
-        );
-        self.paint_border(frame, right, Pane::Settings);
-        if room {
-            let area = Rect::new(
-                inner.x + 1,
-                inner.bottom() - preview::HEIGHT,
-                preview::WIDTH,
-                preview::HEIGHT,
-            );
-            Preview {
-                effect: effect.name,
-                color: self.effective_color(),
-                speed: self.speed,
-                brightness: self.brightness,
-                zone: self.zone,
-                time: self.time,
-            }
-            .draw(area, frame.buffer_mut());
-        }
-    }
-
-    /// The Apply button, and whether the keyboard already has these values.
-    fn apply_lines(&self, sent: bool, what: &str) -> [Line<'static>; 3] {
-        let button = match self.active_profile {
-            Some(n) => format!(" Enter  Apply to profile {} ", n + 1),
-            None => " Enter  Apply to the active profile ".into(),
-        };
-        let (style, note) = if sent {
-            (
-                Style::new().dim(),
-                format!("✓ the keyboard has this {what}").green(),
-            )
-        } else {
-            (
-                Style::new().fg(Color::Black).bg(Color::Green).bold(),
-                format!("● not applied yet, replaces the {what} there now").yellow(),
-            )
-        };
-        [
-            Line::default(),
-            Line::from(vec!["  ".into(), Span::styled(button, style)]),
-            Line::from(vec!["  ".into(), note]),
-        ]
-    }
-
-    fn draw_actuation(&self, frame: &mut Frame, area: Rect) {
-        let bar = |travel: Travel| -> Span {
-            let filled = travel.tenths() as usize / 2; // 20 blocks are 4 mm, the full travel
-            format!("{}{} {travel}", "█".repeat(filled), "░".repeat(20 - filled)).into()
-        };
-        let mut lines: Vec<Line> = TRAVEL_ROWS
-            .iter()
-            .enumerate()
-            .map(|(i, label)| {
-                let value = match i {
-                    0 => bar(self.point),
-                    1 if self.rapid_on => "on".green().bold(),
-                    1 => "off".into(),
-                    _ if !self.rapid_on => "turn on rapid trigger first".dim(),
-                    2 => bar(self.rapid.press),
-                    _ => bar(self.rapid.release),
-                };
-                let here = self.pane == Pane::Main && i == self.travel_row;
-                setting_line(label, vec![value], here)
-            })
-            .collect();
-        let sent = self.active_profile.and_then(|n| self.actuated[n as usize]);
-        lines.extend(self.apply_lines(sent == Some(self.actuation()), "actuation"));
-        lines.push(Line::default());
-        lines.extend(
-            [
-                "  Lower registers sooner, higher needs a deeper press.",
-                "  Rapid trigger releases and presses again on small movements.",
-                "  Applies to all keys. Shows defaults: gimmictl cannot read the current values.",
-            ]
-            .map(|text| Line::from(text).dim()),
-        );
-        frame.render_widget(
-            Paragraph::new(lines)
-                .wrap(Wrap { trim: false })
-                .block(self.pane_block("Actuation", Pane::Main)),
-            area,
-        );
-        self.paint_border(frame, area, Pane::Main);
-    }
-
-    fn color_spans(&self) -> Vec<Span<'static>> {
-        if let Some(text) = &self.typing {
-            return vec![format!("#{text}_").yellow()];
-        }
-        match self.effective_color() {
-            Some(color) => {
-                let [r, g, b] = color;
-                vec!["██ ".fg(Color::Rgb(r, g, b)), hex_color(color).into()]
-            }
-            None if self.effect().takes_color => vec!["multicolored".into()],
-            None => vec!["chosen by the effect".into()],
-        }
-    }
-
-    fn draw_profiles(&self, frame: &mut Frame, area: Rect) {
-        let items = (0..3u8).map(|n| {
-            let active = if self.active_profile == Some(n) {
-                "  ● active"
-            } else {
-                ""
-            };
-            ListItem::new(format!("Profile {}{active}", n + 1))
-        });
-        let mut state = ListState::default().with_selected(Some(self.selected_profile as usize));
-        frame.render_stateful_widget(
-            List::new(items)
-                .highlight_symbol("▶ ")
-                .highlight_style(self.row_style(Pane::Main))
-                .block(self.pane_block("Profiles", Pane::Main)),
-            area,
-            &mut state,
-        );
-        self.paint_border(frame, area, Pane::Main);
-    }
-
-    fn draw_device(&self, frame: &mut Frame, area: Rect) {
-        let mut lines: Vec<Line> = self
-            .rows
-            .iter()
-            .map(|(label, value)| format!("{label:<17}{value}").into())
-            .collect();
-        if lines.is_empty() {
-            lines.push("Nothing read from a keyboard yet.".into());
-        }
-        lines.extend([
-            Line::default(),
-            Line::from(
-                "Polling rate and sleep timer: see `gimmictl help polling` and `help sleep`.",
-            )
-            .dim(),
-        ]);
-        frame.render_widget(
-            Paragraph::new(lines)
-                .wrap(Wrap { trim: false })
-                .block(self.pane_block("Device", Pane::Main)),
-            area,
-        );
-        self.paint_border(frame, area, Pane::Main);
     }
 }
 
@@ -1111,7 +887,7 @@ mod tests {
 
     fn screen(app: &App, width: u16, height: u16) -> String {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-        terminal.draw(|f| app.draw(f)).unwrap();
+        terminal.draw(|f| look_a::draw(app, f)).unwrap();
         terminal.backend().to_string()
     }
 
@@ -1335,7 +1111,7 @@ mod tests {
         press(&mut app, &[KeyCode::Right]);
         let text = screen(&app, 80, 24);
         for part in [
-            "▶ Color",
+            "▶ COLOR",
             "profile 2",
             "the keyboard has this",
             "Lighting › Color",

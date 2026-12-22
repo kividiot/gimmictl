@@ -4,16 +4,13 @@
 use crate::ZoneArg;
 use ratatui::{buffer::Buffer, layout::Rect, style::Color};
 
-type Rgb = [f32; 3];
+pub type Rgb = [f32; 3];
 
-/// Columns per key unit. A 75% board is 16 units wide.
-const UNIT: f32 = 3.0;
-const UNITS: f32 = 16.0;
+/// A 75% board is 16 units wide.
+const UNITS: u16 = 16;
 /// One column of side light and one of space at each end. The side lights follow the keys, as seen
 /// on a GMMK 3 HE 75% ISO: their own setting is stored but shows nothing there.
 const SIDE: u16 = 2;
-pub const WIDTH: u16 = (UNIT * UNITS) as u16 + 2 * SIDE;
-pub const HEIGHT: u16 = ROWS.len() as u16;
 /// Key widths per row, as (count, units).
 const ROWS: [&[(u8, f32)]; 6] = [
     &[(16, 1.0)],
@@ -24,6 +21,37 @@ const ROWS: [&[(u8, f32)]; 6] = [
     &[(3, 1.25), (1, 6.25), (6, 1.0)],
 ];
 const UNLIT: Rgb = [0.13; 3];
+
+/// How large the keyboard is drawn.
+#[derive(Clone, Copy)]
+pub struct Scale {
+    /// Columns per key unit.
+    unit: u16,
+    /// Lines per row of keys.
+    lines: u16,
+}
+
+/// The largest first.
+pub const SCALES: [Scale; 4] = [
+    Scale { unit: 6, lines: 2 },
+    Scale { unit: 5, lines: 2 },
+    Scale { unit: 4, lines: 2 },
+    Scale { unit: 3, lines: 1 },
+];
+
+impl Scale {
+    pub const fn width(self) -> u16 {
+        self.unit * UNITS + 2 * SIDE
+    }
+
+    pub const fn height(self) -> u16 {
+        self.lines * ROWS.len() as u16
+    }
+
+    pub fn is_large(self) -> bool {
+        self.lines > 1
+    }
+}
 
 pub struct Preview<'a> {
     pub effect: &'a str,
@@ -53,7 +81,7 @@ fn keys() -> impl Iterator<Item = (usize, f32)> {
             .iter()
             .flat_map(|&(n, w)| std::iter::repeat_n(w, n as usize));
         widths.scan(0.0, move |left, w| {
-            let center = (*left + w / 2.0) / UNITS;
+            let center = (*left + w / 2.0) / UNITS as f32;
             *left += w;
             Some((y, center))
         })
@@ -71,7 +99,7 @@ fn hue(hue: f32) -> Rgb {
         .map(|shift| (((hue + shift).rem_euclid(1.0) * 6.0 - 3.0).abs() - 1.0).clamp(0.0, 1.0))
 }
 
-fn to_color(rgb: Rgb) -> Color {
+pub fn to_color(rgb: Rgb) -> Color {
     let [r, g, b] = rgb.map(|v| (v.clamp(0.0, 1.0) * 255.0) as u8);
     Color::Rgb(r, g, b)
 }
@@ -87,16 +115,15 @@ fn pressed(x: f32, y: f32, t: f32, glow: impl Fn(f32, f32) -> f32) -> f32 {
             let age = (presses - number) / recent as f32;
             let pick = noise(number, 1.0, 2.0) * keys().count() as f32;
             let (row, center) = keys().nth(pick as usize)?;
-            let same_row = (y * (HEIGHT - 1) as f32 - row as f32).abs() < 0.5;
+            let same_row = (y * (ROWS.len() - 1) as f32 - row as f32).abs() < 0.5;
             same_row.then(|| glow((x - center).abs(), age))
         })
         .fold(0.0, f32::max)
 }
 
-/// The flowing rainbow used for decoration.
-pub fn rainbow(position: f32, time: f32) -> Color {
-    // Mixed with white, to stay readable on a dark background.
-    to_color(hue(position - time * 0.15).map(|v| 0.25 + 0.75 * v))
+/// The flowing rainbow used for decoration. Mixed with some `white` from 0 to 1, to stay readable.
+pub fn rainbow(position: f32, time: f32, white: f32) -> Rgb {
+    hue(position - time * 0.15).map(|v| white + (1.0 - white) * v)
 }
 
 impl Preview<'_> {
@@ -182,28 +209,36 @@ impl Preview<'_> {
     }
 
     /// Does nothing if there is no room.
-    pub fn draw(&self, area: Rect, buf: &mut Buffer) {
-        if area.width < WIDTH || area.height < HEIGHT {
+    pub fn draw(&self, scale: Scale, area: Rect, buf: &mut Buffer) {
+        if area.width < scale.width() || area.height < scale.height() {
             return;
         }
         let lit = self.zone != ZoneArg::Sides;
+        // The last line of a key is a bit shorter, which leaves a gap below it.
+        let (side, last) = if scale.is_large() {
+            ("█", "▀")
+        } else {
+            ("┃", "▇")
+        };
         let mut put = |x: u16, y: u16, symbol, at: f32| {
-            let down = y as f32 / (HEIGHT - 1) as f32;
+            let down = (y / scale.lines) as f32 / (ROWS.len() - 1) as f32;
             let color = if lit { self.color_at(at, down) } else { UNLIT };
             buf[(area.x + x, area.y + y)]
                 .set_symbol(symbol)
                 .set_fg(to_color(color));
         };
-        for (y, row) in (0..).zip(ROWS) {
-            put(0, y, "┃", 0.0);
-            put(WIDTH - 1, y, "┃", 1.0);
+        for y in 0..scale.height() {
+            put(0, y, side, 0.0);
+            put(scale.width() - 1, y, side, 1.0);
+            let is_last = y % scale.lines == scale.lines - 1;
+            let symbol = if is_last { last } else { "█" };
             let mut left = 0.0;
-            for &(count, units) in row {
+            for &(count, units) in ROWS[(y / scale.lines) as usize] {
                 for _ in 0..count {
                     let right = left + units;
-                    let (from, to) = ((left * UNIT).round() as u16, (right * UNIT).round() as u16);
+                    let [from, to] = [left, right].map(|v| (v * scale.unit as f32).round() as u16);
                     for x in from..to - 1 {
-                        put(SIDE + x, y, "▇", (left + right) / 2.0 / UNITS);
+                        put(SIDE + x, y, symbol, (left + right) / 2.0 / UNITS as f32);
                     }
                     left = right;
                 }
@@ -231,7 +266,10 @@ mod tests {
     #[test]
     fn rows_are_equally_wide() {
         for row in ROWS {
-            assert_eq!(row.iter().map(|(n, w)| *n as f32 * w).sum::<f32>(), UNITS);
+            assert_eq!(
+                row.iter().map(|(n, w)| *n as f32 * w).sum::<f32>(),
+                UNITS as f32
+            );
         }
     }
 
@@ -254,7 +292,7 @@ mod tests {
             ..preview(effect)
         };
         keys()
-            .map(|(row, x)| p.color_at(x, row as f32 / (HEIGHT - 1) as f32))
+            .map(|(row, x)| p.color_at(x, row as f32 / (ROWS.len() - 1) as f32))
             .collect()
     }
 
@@ -336,22 +374,25 @@ mod tests {
         assert_eq!(dark.color_at(0.5, 0.5), UNLIT);
         assert_eq!(preview("off").color_at(0.5, 0.5), UNLIT);
 
-        let area = Rect::new(0, 0, WIDTH, HEIGHT);
         let red = Color::Rgb(255, 0, 0);
-        for (zone, expected) in [
-            (ZoneArg::All, red),
-            (ZoneArg::Keys, red),
-            (ZoneArg::Sides, to_color(UNLIT)),
-        ] {
-            let mut buf = Buffer::empty(area);
-            Preview {
-                color: Some([255, 0, 0]),
-                zone,
-                ..preview("solid")
+        for scale in SCALES {
+            let area = Rect::new(0, 0, scale.width(), scale.height());
+            for (zone, expected) in [
+                (ZoneArg::All, red),
+                (ZoneArg::Keys, red),
+                (ZoneArg::Sides, to_color(UNLIT)),
+            ] {
+                let mut buf = Buffer::empty(area);
+                Preview {
+                    color: Some([255, 0, 0]),
+                    zone,
+                    ..preview("solid")
+                }
+                .draw(scale, area, &mut buf);
+                assert_eq!(buf[(0, 0)].fg, expected);
+                assert_eq!(buf[(SIDE, 0)].fg, expected);
+                assert_eq!(buf[(SIDE, area.height - 1)].fg, expected);
             }
-            .draw(area, &mut buf);
-            assert_eq!(buf[(0, 0)].fg, expected);
-            assert_eq!(buf[(SIDE, 0)].fg, expected);
         }
     }
 }
