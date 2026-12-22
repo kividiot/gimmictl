@@ -46,6 +46,18 @@ everything worked.
 
 ## Install
 
+### Arch Linux
+
+    git clone https://github.com/kividiot/gimmictl
+    cd gimmictl/packaging/arch
+    makepkg -si
+
+Then replug the keyboard.
+
+### Other distributions
+
+You need a recent stable Rust.
+
     cargo build --release
     sudo install -m 0755 target/release/gimmictl /usr/local/bin/
     sudo install -m 0644 70-gimmictl.rules /etc/udev/rules.d/
