@@ -5,7 +5,7 @@ mod draw;
 use crate::{
     describe_actuation, describe_device, hex, info_queries, last_actuation, open_keyboard,
     preview::{Preview, Scale, SCALES},
-    remember_actuation, zone_label, ZoneArg, LAST_ACTUATION,
+    remember_actuation, zone_label, ZoneArg, LAST_ACTUATION, POLLING_RATE,
 };
 use gimmictl::{
     actuation::{self, Actuation, RapidTrigger, Travel},
@@ -38,8 +38,8 @@ const SIDES_NOTE: &str = "On the 75% ISO, side lights follow the keys instead.";
 const NEEDS_RAPID: &str = "turn on rapid trigger first";
 const DRY_RUN_NOTE: &str = "dry run, nothing is sent";
 const NO_DEVICE_NOTE: &str = "Nothing read from a keyboard yet.";
-const DEVICE_NOTE: &str =
-    "Polling rate and sleep timer: see `gimmictl help polling` and `help sleep`.";
+const DEVICE_NOTE: &str = "For the sleep timer, see `gimmictl help sleep`.";
+const POLLING_LOCKED: &str = "locked: needs RF firmware 200 or later";
 const PALETTE: [[u8; 3]; 9] = [
     [0xff, 0xff, 0xff],
     [0xff, 0x00, 0x00],
@@ -58,6 +58,16 @@ enum Request {
     Profile(u8),
     Light(Lighting, ZoneArg),
     Actuation(Travel, Option<RapidTrigger>),
+    /// In Hz.
+    Polling(u16),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Polling {
+    /// Older firmware can stop responding when the rate changes.
+    unlocked: bool,
+    /// What the keyboard reports, in Hz.
+    stored: Option<u16>,
 }
 
 type Row = (&'static str, String);
@@ -68,6 +78,7 @@ enum Update {
         profile: Option<u8>,
         lighting: Option<OnKeyboard>,
         actuation: Option<Actuation>,
+        polling: Polling,
     },
     /// The profile, 0-based, its lighting, and the actuation last sent to it.
     Profile(u8, Option<OnKeyboard>, Option<Actuation>),
@@ -75,6 +86,8 @@ enum Update {
     Lit(u8, Lighting, ZoneArg, Option<OnKeyboard>),
     /// The profile, what was sent, and a warning if it could not be remembered.
     Actuated(u8, Actuation, Option<String>),
+    /// The polling rate that was sent, and what the keyboard has now.
+    Polled(u16, Option<u16>),
     /// What a dry run would have sent.
     Dry(Vec<String>),
     Failed(String),
@@ -220,6 +233,7 @@ fn handle(request: &Request, allow_untested: bool) -> Result<Update, String> {
             let mut answers = 0;
             let (mut keys, mut sides) = (None, None);
             let (mut active, mut mode) = (None, None);
+            let mut polling = Polling::default();
             for (label, query, show) in &info_queries() {
                 rows.push((
                     label,
@@ -229,6 +243,10 @@ fn handle(request: &Request, allow_untested: bool) -> Result<Update, String> {
                             if *query == p::get_profile() {
                                 profile = p::parse_profile(&reply).ok();
                                 active = Some(reply);
+                            } else if *query == p::get_firmware(p::FW_RF) {
+                                polling.unlocked = p::can_set_polling(&reply);
+                            } else if *query == p::get_polling() {
+                                polling.stored = p::parse_polling(&reply);
                             } else if *query == actuation::get_mode() {
                                 mode = Some(reply);
                             } else if *query == lighting::get_stored(Zone::Keys) {
@@ -255,6 +273,7 @@ fn handle(request: &Request, allow_untested: bool) -> Result<Update, String> {
                 profile,
                 lighting,
                 actuation: last.value,
+                polling,
             })
         }
         Request::Profile(wanted) => {
@@ -291,6 +310,18 @@ fn handle(request: &Request, allow_untested: bool) -> Result<Update, String> {
             let warning = remember_actuation(&found, active, value, sent)?;
             Ok(Update::Actuated(active.0, value, warning))
         }
+        Request::Polling(hz) => {
+            // Ask again: another keyboard may be connected by now.
+            if !p::can_set_polling(&keyboard.query(&p::get_firmware(p::FW_RF))?) {
+                return Err(format!("the polling rate is {POLLING_LOCKED}"));
+            }
+            let profile = p::parse_profile(&active()?)?;
+            keyboard.send(&p::set_polling(profile, *hz)?)?;
+            let reply = keyboard.query(&p::get_polling()).map_err(|e| {
+                format!("no answer after changing the polling rate, try replugging: {e}")
+            })?;
+            Ok(Update::Polled(*hz, p::parse_polling(&reply)))
+        }
     }
 }
 
@@ -317,6 +348,15 @@ fn dry(request: &Request) -> Update {
                 query,
                 line("custom actuation", &actuation::use_custom()),
                 line("actuation", &report),
+            ],
+            Err(e) => return Update::Failed(e),
+        },
+        Request::Polling(hz) => match p::set_polling(0, *hz) {
+            Ok(report) => vec![
+                line("RF firmware query", &p::get_firmware(p::FW_RF)),
+                query,
+                line(POLLING_RATE, &report),
+                line("polling rate query", &p::get_polling()),
             ],
             Err(e) => return Update::Failed(e),
         },
@@ -426,6 +466,9 @@ struct App {
     rapid: RapidTrigger,
     /// Actuation last sent by gimmictl, per profile. It cannot be read back.
     actuated: [Option<Actuation>; 3],
+    polling: Polling,
+    /// Index into `p::RATES`, which starts with the fastest.
+    rate: usize,
     /// What was drawn where, for the mouse.
     targets: RefCell<Vec<(Rect, Target)>>,
     /// The first effect on screen, so that the list does not jump when one is clicked.
@@ -502,6 +545,12 @@ impl App {
             rapid_on: false,
             rapid: RapidTrigger::default(),
             actuated: [None; 3],
+            // A dry run changes nothing, so it can show everything.
+            polling: Polling {
+                unlocked: dry_run,
+                stored: None,
+            },
+            rate: 0,
             busy: false,
             failed: false,
             status: Vec::new(),
@@ -529,9 +578,11 @@ impl App {
                 profile,
                 lighting,
                 actuation,
+                polling,
             } => {
                 self.show_lighting(lighting);
                 self.show_actuation(profile, actuation);
+                self.show_polling(polling);
                 self.rows = rows;
                 self.active_profile = profile;
                 self.selected_profile = profile.unwrap_or(self.selected_profile);
@@ -568,6 +619,17 @@ impl App {
                 std::iter::once(format!("✓ sent {what} to profile {}", n + 1))
                     .chain(warning)
                     .collect()
+            }
+            Update::Polled(hz, now) => {
+                self.polling.stored = now;
+                match now {
+                    Some(now) if now == hz => vec![format!("✓ the polling rate is {hz} Hz")],
+                    Some(now) => {
+                        self.failed = true;
+                        vec![format!("sent {hz} Hz, but the keyboard reports {now} Hz")]
+                    }
+                    None => vec![format!("sent {hz} Hz, not confirmed")],
+                }
             }
             Update::Dry(lines) => lines,
             Update::Failed(e) => {
@@ -612,6 +674,24 @@ impl App {
             self.rapid_on = rapid.is_some();
             self.rapid = rapid.unwrap_or_default();
         }
+    }
+
+    /// Shows what the keyboard has, but keeps a choice that was not applied yet.
+    fn show_polling(&mut self, now: Polling) {
+        let unchanged = self.rows.is_empty() || self.polling.stored == Some(self.hz());
+        self.polling = now;
+        let stored = p::RATES.iter().position(|r| Some(r.0) == now.stored);
+        if let Some(rate) = stored.filter(|_| unchanged || !now.unlocked) {
+            self.rate = rate;
+        }
+        if self.screen == 3 && !now.unlocked {
+            self.on_button = false;
+        }
+    }
+
+    /// The chosen polling rate.
+    fn hz(&self) -> u16 {
+        p::RATES[self.rate].0
     }
 
     /// What gimmictl last sent to the active profile, if known.
@@ -664,8 +744,7 @@ impl App {
                 (_, 0) => return self.on_lighting_key(code),
                 (_, 1) => return self.on_profile_key(code),
                 (_, 2) => return self.on_actuation_key(code),
-                _ if matches!(code, KeyCode::Up | KeyCode::Esc) => self.pane = Pane::Tabs,
-                _ => {}
+                _ => return self.on_device_key(code),
             },
         }
         None
@@ -740,13 +819,12 @@ impl App {
                 return self.on_key(KeyCode::Enter.into());
             }
             Target::Row(row, area) => {
-                let selected = if self.screen == 0 {
-                    &mut self.setting
-                } else {
-                    &mut self.travel_row
+                let before = match self.screen {
+                    0 => std::mem::replace(&mut self.setting, row),
+                    2 => std::mem::replace(&mut self.travel_row, row),
+                    _ => row, // the only one
                 };
-                let was_here = *selected == row && self.pane == row_pane && !was_on_button;
-                *selected = row;
+                let was_here = before == row && self.pane == row_pane && !was_on_button;
                 self.pane = row_pane;
                 let end = area.start + area.gauge;
                 if (area.start..end).contains(&x) {
@@ -764,10 +842,10 @@ impl App {
 
     /// What ←→ do on the row the user is on.
     fn change(&mut self, up: bool) {
-        if self.screen == 0 {
-            self.adjust(up);
-        } else {
-            self.adjust_travel(up);
+        match self.screen {
+            0 => self.adjust(up),
+            2 => self.adjust_travel(up),
+            _ => self.adjust_rate(up),
         }
     }
 
@@ -838,6 +916,27 @@ impl App {
             _ => {}
         }
         None
+    }
+
+    /// Only the polling rate can be changed here, and only if it is unlocked.
+    fn on_device_key(&mut self, code: KeyCode) -> Option<Request> {
+        match code {
+            KeyCode::Up | KeyCode::Esc => self.pane = Pane::Tabs,
+            _ if !self.polling.unlocked => {}
+            KeyCode::Down => self.on_button = true,
+            KeyCode::Left | KeyCode::Right => self.adjust_rate(code == KeyCode::Right),
+            KeyCode::Enter if !self.busy => return Some(Request::Polling(self.hz())),
+            _ => {}
+        }
+        None
+    }
+
+    fn adjust_rate(&mut self, up: bool) {
+        self.rate = if up {
+            self.rate.saturating_sub(1)
+        } else {
+            (self.rate + 1).min(p::RATES.len() - 1)
+        };
     }
 
     fn adjust_travel(&mut self, up: bool) {
@@ -1001,6 +1100,19 @@ impl App {
         self.apply(done, "actuation", "✓ last set by gimmictl")
     }
 
+    fn apply_polling(&self) -> Action {
+        let done = self.polling.stored == Some(self.hz());
+        Action {
+            button: format!("Enter  Apply {} Hz", self.hz()),
+            done,
+            note: if done {
+                "✓ the keyboard has this rate".into()
+            } else {
+                "● not tried on this firmware yet, may need a replug".into()
+            },
+        }
+    }
+
     /// The first one matters most, in case there is no room for all.
     fn travel_notes(&self) -> [&'static str; 3] {
         [
@@ -1091,6 +1203,7 @@ impl App {
             (Pane::Main, 0) => format!("{screen} › {}", self.effect().name),
             (Pane::Main, 1) => format!("{screen} › Profile {}", self.selected_profile + 1),
             (Pane::Main, 2) => format!("{screen} › {}", TRAVEL_ROWS[self.travel_row].trim()),
+            _ if self.polling.unlocked => format!("{screen} › Polling rate"),
             _ => screen.into(),
         }
     }
@@ -1136,6 +1249,13 @@ impl App {
                 ("Esc", "back"),
                 ("q", "quit"),
             ],
+            _ if self.polling.unlocked => &[
+                ("←→", "polling rate"),
+                ("Enter", "apply"),
+                ("r", "refresh"),
+                ("Esc", "back"),
+                ("q", "quit"),
+            ],
             _ => &[("r", "refresh"), ("Esc", "back"), ("q", "quit")],
         }
     }
@@ -1175,7 +1295,10 @@ mod tests {
             press(&mut app, &[Char('3'), Right, Down, Left, Down, Left]),
             None
         );
-        assert_eq!(press(&mut app, &[Char('4'), Enter]), None); // Device screen
+        app.polling.unlocked = false;
+        assert_eq!(press(&mut app, &[Char('4'), Enter]), None);
+        app.polling.unlocked = true;
+        assert_eq!(press(&mut app, &[Left, Right, Left, Down]), None);
         assert_eq!(press(&mut app, &[Char('1'), Up, Esc, Enter]), None); // opens the screen
         assert_eq!(
             press(&mut app, &[Char('2'), Down, Enter]),
@@ -1304,6 +1427,55 @@ mod tests {
     }
 
     #[test]
+    fn polling_is_locked_on_old_firmware() {
+        use KeyCode::*;
+        let info = |unlocked, hz: u16| Update::Info {
+            rows: vec![("model", "x".into()), (POLLING_RATE, format!("{hz} Hz"))],
+            profile: Some(0),
+            lighting: None,
+            actuation: None,
+            polling: Polling {
+                unlocked,
+                stored: Some(hz),
+            },
+        };
+        for size in [(80, 24), (140, 45)] {
+            // Not a dry run, so it is locked until the keyboard has answered.
+            let mut app = App::new(false);
+            let try_all = |app: &mut App| press(app, &[Char('4'), Left, Down, Enter]);
+            assert_eq!(try_all(&mut app), None);
+            app.on_update(info(false, 8000));
+            assert_eq!(try_all(&mut app), None);
+            assert_eq!((app.hz(), app.on_button), (8000, false));
+            let text = screen(&app, size.0, size.1);
+            assert!(
+                text.contains(&format!("8000 Hz, {POLLING_LOCKED}")),
+                "{text}"
+            );
+            assert!(!text.contains("Apply"), "{text}");
+            assert_eq!(click(&mut app, size, "8000 Hz", 0), None);
+            assert_eq!(app.hz(), 8000);
+
+            app.on_update(info(true, 1000));
+            assert_eq!(app.hz(), 1000);
+            let text = screen(&app, size.0, size.1);
+            assert_eq!(text.matches("POLLING RATE").count(), 1, "{text}");
+            assert!(!text.contains(POLLING_LOCKED), "{text}");
+            click(&mut app, size, "1000 Hz", 0);
+            assert_eq!(app.hz(), 2000);
+            app.on_update(info(true, 1000)); // a refresh keeps the choice
+            let sent = click(&mut app, size, "Enter  Apply", 0);
+            assert_eq!(sent, Some(Request::Polling(2000)));
+            app.on_update(Update::Polled(2000, Some(1000)));
+            assert!(app.failed && !app.apply_polling().done);
+            app.on_update(Update::Polled(2000, Some(2000)));
+            assert!(!app.failed && app.apply_polling().done);
+            app.on_update(info(false, 8000)); // another keyboard
+            assert_eq!((app.hz(), app.on_button), (8000, false));
+        }
+    }
+
+    #[test]
     fn the_effect_list_scrolls_and_stays_put() {
         let mut app = App::new(true);
         screen(&app, 80, 24);
@@ -1326,7 +1498,12 @@ mod tests {
     #[test]
     fn the_button_can_be_reached_and_pressed() {
         use KeyCode::*;
-        for (screen_key, rows, name) in [('1', 4, "Apply"), ('2', 3, "Switch"), ('3', 4, "Apply")] {
+        for (screen_key, rows, name) in [
+            ('1', 4, "Apply"),
+            ('2', 3, "Switch"),
+            ('3', 4, "Apply"),
+            ('4', 1, "Apply"),
+        ] {
             let mut app = App::new(true);
             press(&mut app, &[Char(screen_key)]);
             if screen_key == '1' {
@@ -1396,6 +1573,7 @@ mod tests {
                 sides: stored(sides),
             }),
             actuation: None,
+            polling: Polling::default(),
         };
         let mut app = App::new(false);
         app.on_update(info(&blue, &rainbow));
@@ -1462,6 +1640,7 @@ mod tests {
             profile: Some(0),
             lighting: None,
             actuation: Some(first),
+            polling: Polling::default(),
         });
         assert_eq!(app.actuation(), first);
         press(&mut app, &[Char('3')]);

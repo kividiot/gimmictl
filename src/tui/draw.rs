@@ -321,8 +321,10 @@ fn draw_strip(app: &App, frame: &mut Frame, area: Rect) {
 /// What the user is on, in a few words.
 fn hero_text(app: &App) -> String {
     match (app.pane, app.screen) {
-        (Pane::Tabs, _) | (_, 3) => SCREENS[app.screen].into(),
+        (Pane::Tabs, _) => SCREENS[app.screen].into(),
         _ if app.on_button => app.button_name().into(),
+        (_, 3) if app.polling.unlocked => format!("{} Hz", app.hz()),
+        (_, 3) => SCREENS[app.screen].into(),
         (Pane::Settings, _) => match SETTINGS[app.setting] {
             Setting::Color if app.typing.is_some() => app.color_text(),
             Setting::Color => match app.effective_color() {
@@ -745,18 +747,36 @@ fn profile_row(
 fn draw_device(app: &App, frame: &mut Frame, area: Rect) {
     let here = app.pane == Pane::Main;
     let room = panel(frame, area, "Device", here);
+    let unlocked = app.polling.unlocked;
     let lines = tallest(room, |height| {
         let mut lines = Vec::new();
-        for (label, value) in &app.rows {
-            lines.push(Line::from(vec![
-                format!("   {:<16}", label.to_uppercase()).fg(ACCENT),
-                value.clone().bold(),
-            ]));
+        if unlocked {
+            let value = plain(format!("{} Hz", app.hz()).bold());
+            let here = here && !app.on_button;
+            lines.extend(menu_row(POLLING_RATE, value, here, height, room.width));
+            let wide = room.width >= WIDE;
+            lines.extend(action(app, app.apply_polling(), height > 1, wide));
             if height > 1 {
                 lines.push(Line::default());
             }
         }
-        if lines.is_empty() {
+        for (label, value) in &app.rows {
+            let mut value = value.clone();
+            if *label == POLLING_RATE {
+                if unlocked {
+                    continue; // shown above
+                }
+                value = format!("{value}, {POLLING_LOCKED}");
+            }
+            lines.push(Line::from(vec![
+                format!("   {:<16}", label.to_uppercase()).fg(ACCENT),
+                value.bold(),
+            ]));
+            if height > 2 {
+                lines.push(Line::default());
+            }
+        }
+        if app.rows.is_empty() {
             lines.extend([format!("   {NO_DEVICE_NOTE}").into(), Line::default()]);
         }
         if height > 1 {
@@ -767,6 +787,11 @@ fn draw_device(app: &App, frame: &mut Frame, area: Rect) {
         lines
     });
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), room);
+    if unlocked {
+        row_targets(app, frame, room, &[value_row(0, POLLING_RATE, false, room)]);
+        let text = app.apply_polling().button;
+        button_target(app, frame, room, &text, Target::Button);
+    }
     button_target(app, frame, room, "r  Refresh", Target::Refresh);
 }
 

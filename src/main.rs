@@ -321,6 +321,9 @@ fn describe_sleep(seconds: Option<u16>) -> String {
     }
 }
 
+/// The row that the terminal app can change.
+const POLLING_RATE: &str = "polling rate";
+
 type Show = fn(&p::Report) -> String;
 
 /// What the keyboard can report about itself, and how to read each reply.
@@ -340,7 +343,7 @@ fn info_queries() -> [(&'static str, p::Report, Show); 9] {
         ("active profile", p::get_profile(), |r| {
             p::parse_profile(r).map_or_else(|e| e, |n| (n + 1).to_string())
         }),
-        ("polling rate", p::get_polling(), |r| {
+        (POLLING_RATE, p::get_polling(), |r| {
             describe_polling(p::parse_polling(r))
         }),
         ("sleep timer", p::get_sleep(), |r| {

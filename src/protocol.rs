@@ -116,11 +116,16 @@ pub fn parse_polling(r: &Report) -> Option<u16> {
     RATES.iter().find(|rate| rate.1 == r[2]).map(|rate| rate.0)
 }
 
-/// Why this rate must not be set, given the reply about the RF firmware. Version 100 stored 1000 Hz
-/// on a GMMK 3 HE 75% ISO, but then stopped responding until it was replugged. Other versions
-/// before 200 are unknown.
+/// Whether the polling rate may be changed, given the reply about the RF firmware. Version 100 stored
+/// 1000 Hz on a GMMK 3 HE 75% ISO, but then stopped responding until it was replugged. Other
+/// versions before 200 are unknown.
+pub fn can_set_polling(rf_firmware: &Report) -> bool {
+    u16::from_le_bytes([rf_firmware[1], rf_firmware[2]]) >= 0x200
+}
+
+/// Why this rate must not be set. 8000 Hz is what older firmware runs at, so it does no harm there.
 pub fn check_polling(rf_firmware: &Report, hz: u16) -> Result<(), String> {
-    if hz == 8000 || u16::from_le_bytes([rf_firmware[1], rf_firmware[2]]) >= 0x200 {
+    if hz == 8000 || can_set_polling(rf_firmware) {
         return Ok(());
     }
     Err(format!(
@@ -231,6 +236,10 @@ mod tests {
             .contains("RF firmware 100"));
         assert!(check_polling(&version(1), 8000).is_ok());
         assert!(check_polling(&version(2), 1000).is_ok());
+        assert_eq!(
+            [1, 2, 3].map(|v| can_set_polling(&version(v))),
+            [false, true, true]
+        );
     }
 
     #[test]

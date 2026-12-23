@@ -38,7 +38,7 @@ Early. "Tried" means on one keyboard, a GMMK 3 HE 75% ISO (`342d:e3f3`).
 | `dump` | Yes. Its key tables (`e5`) only echo on RF firmware 100; 200 should answer |
 | `sleep` | No: the keyboard answers but does not store the timer (main firmware 103, RF 100, LED 100) |
 | `actuation` | Yes, with and without `--rapid-trigger`, judged by feel; stored per profile |
-| `polling` | Showing the rate: yes. Setting it: no. On RF firmware 100 the keyboard accepted 1000 Hz and then stopped responding until it was replugged, so gimmictl only allows other rates than 8000 Hz from RF firmware 200, where it is untested |
+| `polling` | Showing the rate: yes. Setting it: no. On RF firmware 100 the keyboard accepted 1000 Hz and then stopped responding until it was replugged, so gimmictl only allows other rates than 8000 Hz from RF firmware 200, where it is untested. The terminal app has the same lock |
 
 The other GMMK 3 HE and PRO HE models use the same protocol but are untested, so changing their
 settings needs `--allow-untested`. Keyboards without HE use other protocols and are not supported yet.
