@@ -6,9 +6,9 @@ PRO HE; other models are welcome. Not affiliated with, endorsed by or supported 
 The name is GMMK read aloud, "gimmick": an ingenious or novel device. Plus "ctl", because Linux.
 
 Run `gimmictl` on its own for a terminal app with lighting, profiles, actuation and device information.
-Nothing changes on the keyboard until you press Enter. In terminals with 24-bit color it also
-previews the lighting, as an impression only; `a` stops the animation. Everything also works as a
-command:
+Nothing changes on the keyboard until you press Enter, or click Apply or Switch. To select text with
+the mouse, hold Shift or start it with `--no-mouse`. In terminals with 24-bit color it also previews
+the lighting, as an impression only; `a` stops the animation. Everything also works as a command:
 
     gimmictl info
     gimmictl profile 2
@@ -45,6 +45,11 @@ settings needs `--allow-untested`. Keyboards without HE use other protocols and 
 
 There are no firmware updates, calibration or factory reset. The keyboard stores settings in
 flash. It can report its lighting, profile and actuation mode, but not everything else.
+
+It can't report the actuation values, so gimmictl remembers what it last sent to each profile, in
+`~/.local/share/gimmictl/actuation`. `gimmictl info` and the terminal app show this as set by
+gimmictl. They can't see changes made by another program or a factory reset, and two keyboards of
+the same model share the values.
 
 Tried it on another model or firmware? Please
 [report how it went](https://github.com/kividiot/gimmictl/issues/new?template=report.yml), also if

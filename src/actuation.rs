@@ -18,6 +18,11 @@ impl Travel {
     /// What the official app starts from.
     pub const DEFAULT: Self = Self(20);
 
+    /// The nearest distance within the limits.
+    pub fn from_tenths(tenths: u8) -> Self {
+        Self(tenths).clamp(MIN, MAX)
+    }
+
     /// One tenth more or less, within the limits.
     pub fn step(self, up: bool) -> Self {
         let next = if up { self.0 + 1 } else { self.0 - 1 };
@@ -26,6 +31,11 @@ impl Travel {
 
     pub fn tenths(self) -> u8 {
         self.0
+    }
+
+    /// Millimetres without the unit, as `parse_travel` reads them.
+    pub fn number(self) -> String {
+        format!("{}.{}", self.0 / 10, self.0 % 10)
     }
 
     fn byte(self) -> u8 {
@@ -45,7 +55,7 @@ impl Default for RapidTrigger {
 
 impl fmt::Display for Travel {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "{}.{} mm", self.0 / 10, self.0 % 10)
+        write!(f, "{} mm", self.number())
     }
 }
 
@@ -75,6 +85,9 @@ pub struct RapidTrigger {
     pub release: Travel,
 }
 
+/// Where keys register, and rapid trigger if it is on.
+pub type Actuation = (Travel, Option<RapidTrigger>);
+
 /// Reads one distance for both directions, or `press,release`.
 pub fn parse_rapid_trigger(s: &str) -> Result<RapidTrigger, String> {
     let (press, release) = s.split_once(',').unwrap_or((s, s));
@@ -93,6 +106,11 @@ pub fn use_custom() -> Report {
 /// Asks whether the active profile uses its own actuation or a preset.
 pub fn get_mode() -> Report {
     command(&[0x9d])
+}
+
+/// Whether a preset is in use, so that custom actuation has no effect. False if not reported.
+pub fn uses_preset(reply: &Report) -> bool {
+    reply[..8] != get_mode()[..8] && reply[1] != 3
 }
 
 pub fn parse_mode(reply: &Report) -> String {
@@ -163,7 +181,9 @@ mod tests {
         let mut reply = [0; 64];
         reply[..2].copy_from_slice(&[0x9d, 3]);
         assert_eq!(parse_mode(&reply), "custom");
+        assert!(!uses_preset(&reply) && !uses_preset(&get_mode()));
         reply[1] = 0;
+        assert!(uses_preset(&reply));
         assert_eq!(parse_mode(&reply), "built-in preset (0)");
         assert_eq!(parse_mode(&get_mode()), "not reported by this firmware");
     }
@@ -173,6 +193,7 @@ mod tests {
         assert_eq!(Travel(15).step(true), Travel(16));
         assert_eq!(Travel(15).step(false), Travel(14));
         assert_eq!((MIN.step(false), MAX.step(true)), (MIN, MAX));
+        assert_eq!([0, 15, 40].map(Travel::from_tenths), [MIN, Travel(15), MAX]);
     }
 
     #[test]

@@ -1,27 +1,29 @@
 //! The terminal app. The keyboard needs about half a second per command, so a worker thread
-//! talks to it while this one keeps drawing. What it looks like is in `look_a` and
-//! `look_b`.
-mod look_a;
-mod look_b;
+//! talks to it while this one keeps drawing. What it looks like is in `draw`.
+mod draw;
 
 use crate::{
-    describe_actuation, describe_device, hex, info_queries, open_keyboard,
+    describe_actuation, describe_device, hex, info_queries, last_actuation, open_keyboard,
     preview::{Preview, Scale, SCALES},
-    zone_label, ZoneArg,
+    remember_actuation, zone_label, ZoneArg, LAST_ACTUATION,
 };
 use gimmictl::{
-    actuation::{self, RapidTrigger, Travel},
+    actuation::{self, Actuation, RapidTrigger, Travel},
     device::Keyboard,
     lighting::{self, parse_color, Effect, Lighting, Stored, Zone, EFFECTS},
     protocol as p,
 };
 use ratatui::{
-    crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
-    layout::Rect,
+    crossterm::event::{
+        self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
+        MouseEventKind,
+    },
+    layout::{Position, Rect},
     text::Line,
-    Frame,
 };
 use std::{
+    cell::{Cell, RefCell},
+    io::{stdout, Write},
     sync::mpsc::{channel, Receiver, Sender, TryRecvError},
     thread,
     time::{Duration, Instant},
@@ -34,12 +36,6 @@ const SCREENS: [&str; 4] = ["Lighting", "Profiles", "Actuation", "Device"];
 const TRAVEL_ROWS: [&str; 4] = ["Registers at", "Rapid trigger", "  Press", "  Release"];
 const SIDES_NOTE: &str = "On the 75% ISO, side lights follow the keys instead.";
 const NEEDS_RAPID: &str = "turn on rapid trigger first";
-/// The first one matters most, in case there is no room for all.
-const TRAVEL_NOTES: [&str; 3] = [
-    "Applies to all keys. Shows defaults: gimmictl cannot read the current values.",
-    "Lower registers sooner, higher needs a deeper press.",
-    "Rapid trigger releases and presses again on small movements.",
-];
 const DRY_RUN_NOTE: &str = "dry run, nothing is sent";
 const NO_DEVICE_NOTE: &str = "Nothing read from a keyboard yet.";
 const DEVICE_NOTE: &str =
@@ -71,38 +67,20 @@ enum Update {
         rows: Vec<Row>,
         profile: Option<u8>,
         lighting: Option<OnKeyboard>,
+        actuation: Option<Actuation>,
     },
-    /// The profile, 0-based, and its lighting.
-    Profile(u8, Option<OnKeyboard>),
+    /// The profile, 0-based, its lighting, and the actuation last sent to it.
+    Profile(u8, Option<OnKeyboard>, Option<Actuation>),
     /// The profile the lighting was stored in, what was sent, and what the keyboard has now.
     Lit(u8, Lighting, ZoneArg, Option<OnKeyboard>),
-    /// The same for actuation.
-    Actuated(u8, Travel, Option<RapidTrigger>),
+    /// The profile, what was sent, and a warning if it could not be remembered.
+    Actuated(u8, Actuation, Option<String>),
     /// What a dry run would have sent.
     Dry(Vec<String>),
     Failed(String),
 }
 
-/// How the app is drawn. Temporary, to compare two designs. To drop one: delete its file, this enum
-/// and the `--look` option.
-#[derive(Clone, Copy, Debug, PartialEq, clap::ValueEnum)]
-pub enum Look {
-    /// Keycaps
-    A,
-    /// Heads-up display
-    B,
-}
-
-impl Look {
-    fn draw(self, app: &App, frame: &mut Frame) {
-        match self {
-            Self::A => look_a::draw(app, frame),
-            Self::B => look_b::draw(app, frame),
-        }
-    }
-}
-
-pub fn run(dry_run: bool, allow_untested: bool, look: Look) -> Result<(), String> {
+pub fn run(dry_run: bool, allow_untested: bool, mouse: bool) -> Result<(), String> {
     let (requests, inbox) = channel();
     let (outbox, updates) = channel();
     let mut terminal = ratatui::try_init().map_err(|e| format!("cannot use the terminal: {e}"))?;
@@ -122,7 +100,9 @@ pub fn run(dry_run: bool, allow_untested: bool, look: Look) -> Result<(), String
     // Other terminals would show the wrong colors.
     app.rgb = std::env::var("COLORTERM").is_ok_and(|v| v == "truecolor" || v == "24bit")
         && std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty());
-    let result = event_loop(&mut terminal, look, &mut app, &requests, &updates);
+    let mouse = mouse.then(MouseReports::start);
+    let result = event_loop(&mut terminal, &mut app, &requests, &updates);
+    drop(mouse);
     ratatui::restore();
     // Let a command that is under way finish, so the keyboard is not left half changed.
     drop(requests);
@@ -130,9 +110,31 @@ pub fn run(dry_run: bool, allow_untested: bool, look: Look) -> Result<(), String
     result
 }
 
+/// Makes the terminal report clicks, drags and the wheel, until dropped. Crossterm would also ask
+/// for every movement, which wakes the app up for nothing.
+struct MouseReports;
+
+impl MouseReports {
+    fn start() -> Self {
+        Self::write("\x1b[?1000h\x1b[?1002h\x1b[?1006h");
+        Self
+    }
+
+    fn write(codes: &str) {
+        let mut out = stdout();
+        // Without the mouse, the app still works.
+        let _ = out.write_all(codes.as_bytes()).and_then(|()| out.flush());
+    }
+}
+
+impl Drop for MouseReports {
+    fn drop(&mut self) {
+        Self::write("\x1b[?1006l\x1b[?1002l\x1b[?1000l");
+    }
+}
+
 fn event_loop(
     terminal: &mut ratatui::DefaultTerminal,
-    look: Look,
     app: &mut App,
     requests: &Sender<Request>,
     updates: &Receiver<Update>,
@@ -149,15 +151,23 @@ fn event_loop(
         if app.animate {
             app.time = app.clock;
         }
-        terminal.draw(|frame| look.draw(app, frame)).map_err(io)?;
-        if event::poll(TICK).map_err(io)? {
-            if let Event::Key(key) = event::read().map_err(io)? {
-                if key.kind != KeyEventKind::Release {
-                    if let Some(request) = app.on_key(key) {
-                        submit(app, request)?;
-                    }
-                }
+        terminal.draw(|frame| draw::draw(app, frame)).map_err(io)?;
+        let mut wait = TICK;
+        while event::poll(wait).map_err(io)? {
+            let request = match event::read().map_err(io)? {
+                Event::Key(key) if key.kind != KeyEventKind::Release => app.on_key(key),
+                Event::Mouse(mouse) => app.on_mouse(mouse),
+                _ => None,
+            };
+            if let Some(request) = request {
+                submit(app, request)?;
             }
+            // Dragging sends many events, which need no drawing in between. Anything else does,
+            // as the next click is about what is on screen by then.
+            if app.dragging.is_none() {
+                break;
+            }
+            wait = Duration::ZERO;
         }
         match updates.try_recv() {
             Ok(update) => app.on_update(update),
@@ -202,13 +212,14 @@ impl OnKeyboard {
 /// Runs on the worker thread. Opens the keyboard each time, so replugging it is no problem.
 fn handle(request: &Request, allow_untested: bool) -> Result<Update, String> {
     let (found, keyboard) = open_keyboard(allow_untested, *request != Request::Refresh)?;
-    let active = || p::parse_profile(&keyboard.query(&p::get_profile())?);
+    let active = || keyboard.query(&p::get_profile());
     match request {
         Request::Refresh => {
             let mut rows = Vec::from(describe_device(&found));
             let mut profile = None;
             let mut answers = 0;
             let (mut keys, mut sides) = (None, None);
+            let (mut active, mut mode) = (None, None);
             for (label, query, show) in &info_queries() {
                 rows.push((
                     label,
@@ -217,6 +228,9 @@ fn handle(request: &Request, allow_untested: bool) -> Result<Update, String> {
                             answers += 1;
                             if *query == p::get_profile() {
                                 profile = p::parse_profile(&reply).ok();
+                                active = Some(reply);
+                            } else if *query == actuation::get_mode() {
+                                mode = Some(reply);
                             } else if *query == lighting::get_stored(Zone::Keys) {
                                 keys = Stored::from_reply(Zone::Keys, &reply).ok();
                             } else if *query == lighting::get_stored(Zone::Sides) {
@@ -231,6 +245,8 @@ fn handle(request: &Request, allow_untested: bool) -> Result<Update, String> {
             if answers == 0 {
                 return Err("the keyboard did not answer".into());
             }
+            let last = last_actuation(&found, active.as_ref(), mode.as_ref());
+            rows.push((LAST_ACTUATION, last.text));
             let lighting = keys
                 .zip(sides)
                 .map(|(keys, sides)| OnKeyboard { keys, sides });
@@ -238,19 +254,27 @@ fn handle(request: &Request, allow_untested: bool) -> Result<Update, String> {
                 rows,
                 profile,
                 lighting,
+                actuation: last.value,
             })
         }
         Request::Profile(wanted) => {
             keyboard.send(&p::set_profile(*wanted)?)?;
-            let now = active()?;
+            let reply = active()?;
+            let now = p::parse_profile(&reply)?;
             if now != *wanted {
                 return Err(format!("the keyboard stayed on profile {}", now + 1));
             }
-            Ok(Update::Profile(now, OnKeyboard::read(&keyboard)?))
+            let mode = keyboard.query(&actuation::get_mode()).ok();
+            let last = last_actuation(&found, Some(&reply), mode.as_ref());
+            Ok(Update::Profile(
+                now,
+                OnKeyboard::read(&keyboard)?,
+                last.value,
+            ))
         }
         Request::Light(lighting, zone) => {
             // Ask first: the profile can also be switched on the keyboard itself.
-            let profile = active()?;
+            let profile = p::parse_profile(&active()?)?;
             for zone in zone.zones() {
                 keyboard.send(&lighting.report(*zone))?;
             }
@@ -258,11 +282,14 @@ fn handle(request: &Request, allow_untested: bool) -> Result<Update, String> {
             Ok(Update::Lit(profile, lighting.clone(), *zone, now))
         }
         Request::Actuation(point, rapid) => {
-            let active = p::parse_profile_and_layer(&keyboard.query(&p::get_profile())?)?;
+            let active = p::parse_profile_and_layer(&active()?)?;
             let report = actuation::set_all_keys(active, *point, *rapid)?;
-            keyboard.send(&actuation::use_custom())?;
-            keyboard.send(&report)?;
-            Ok(Update::Actuated(active.0, *point, *rapid))
+            let sent = keyboard
+                .send(&actuation::use_custom())
+                .and_then(|()| keyboard.send(&report));
+            let value = (*point, *rapid);
+            let warning = remember_actuation(&found, active, value, sent)?;
+            Ok(Update::Actuated(active.0, value, warning))
         }
     }
 }
@@ -352,6 +379,26 @@ enum Pane {
     Settings,
 }
 
+/// What a click can hit.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Target {
+    Tab(usize),
+    Effect(usize),
+    /// A row with a value.
+    Row(usize, ValueArea),
+    Profile(u8),
+    /// Apply or Switch.
+    Button,
+    Refresh,
+}
+
+/// Where the value of a row starts, and how long its gauge is, or 0 without one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ValueArea {
+    start: u16,
+    gauge: u16,
+}
+
 struct App {
     dry_run: bool,
     screen: usize,
@@ -370,13 +417,21 @@ struct App {
     rows: Vec<Row>,
     /// The lighting of the active profile.
     on_keyboard: Option<OnKeyboard>,
+    /// On the button below the rows. Enter does the same on any row.
+    on_button: bool,
     /// Index into `TRAVEL_ROWS`.
     travel_row: usize,
     point: Travel,
     rapid_on: bool,
     rapid: RapidTrigger,
-    /// Actuation set by this run, per profile. This tool cannot read it back.
-    actuated: [Option<(Travel, Option<RapidTrigger>)>; 3],
+    /// Actuation last sent by gimmictl, per profile. It cannot be read back.
+    actuated: [Option<Actuation>; 3],
+    /// What was drawn where, for the mouse.
+    targets: RefCell<Vec<(Rect, Target)>>,
+    /// The first effect on screen, so that the list does not jump when one is clicked.
+    first_effect: Cell<usize>,
+    /// The gauge that follows the mouse until the button is released.
+    dragging: Option<(usize, ValueArea)>,
     /// Seconds since the start; `time` stands still while animations are off.
     clock: f32,
     time: f32,
@@ -422,6 +477,9 @@ impl App {
             dry_run,
             screen: 0,
             pane: Pane::Main,
+            targets: RefCell::default(),
+            first_effect: Cell::new(0),
+            dragging: None,
             clock: 0.0,
             time: 0.0,
             animate: true,
@@ -438,6 +496,7 @@ impl App {
             active_profile: None,
             rows: Vec::new(),
             on_keyboard: None,
+            on_button: false,
             travel_row: 0,
             point: Travel::DEFAULT,
             rapid_on: false,
@@ -469,15 +528,18 @@ impl App {
                 rows,
                 profile,
                 lighting,
+                actuation,
             } => {
                 self.show_lighting(lighting);
+                self.show_actuation(profile, actuation);
                 self.rows = rows;
                 self.active_profile = profile;
                 self.selected_profile = profile.unwrap_or(self.selected_profile);
                 Vec::new()
             }
-            Update::Profile(n, lighting) => {
+            Update::Profile(n, lighting, actuation) => {
                 self.show_lighting(lighting);
+                self.show_actuation(Some(n), actuation);
                 self.active_profile = Some(n);
                 vec![format!("✓ profile {} is active", n + 1)]
             }
@@ -499,11 +561,13 @@ impl App {
                     None => vec![format!("sent {what} to profile {}, not confirmed", n + 1)],
                 }
             }
-            Update::Actuated(n, point, rapid) => {
+            Update::Actuated(n, (point, rapid), warning) => {
                 self.active_profile = Some(n);
                 self.actuated[n as usize] = Some((point, rapid));
                 let what = describe_actuation(point, rapid);
-                vec![format!("✓ sent {what}, stored in profile {}", n + 1)]
+                std::iter::once(format!("✓ sent {what} to profile {}", n + 1))
+                    .chain(warning)
+                    .collect()
             }
             Update::Dry(lines) => lines,
             Update::Failed(e) => {
@@ -535,6 +599,26 @@ impl App {
         self.zone = ZoneArg::Keys;
     }
 
+    /// Starts from what gimmictl last sent, but keeps choices that were not applied yet.
+    fn show_actuation(&mut self, profile: Option<u8>, last: Option<Actuation>) {
+        let default = (Travel::DEFAULT, None);
+        let unchanged = self.actuation() == self.last_actuation().unwrap_or(default);
+        if let Some(n) = profile {
+            self.actuated[n as usize] = last;
+        }
+        if unchanged {
+            let (point, rapid) = last.unwrap_or(default);
+            self.point = point;
+            self.rapid_on = rapid.is_some();
+            self.rapid = rapid.unwrap_or_default();
+        }
+    }
+
+    /// What gimmictl last sent to the active profile, if known.
+    fn last_actuation(&self) -> Option<Actuation> {
+        self.active_profile.and_then(|n| self.actuated[n as usize])
+    }
+
     /// Whether the keyboard already has the lighting on screen.
     fn is_applied(&self) -> bool {
         self.on_keyboard
@@ -551,6 +635,19 @@ impl App {
         if self.typing.is_some() {
             self.type_color(key.code);
             return None;
+        }
+        if self.on_button {
+            match key.code {
+                KeyCode::Left | KeyCode::Right | KeyCode::Down => return None,
+                KeyCode::Enter => {}
+                // Up goes to the last row, and all others work as they do there.
+                code => {
+                    self.on_button = false;
+                    if code == KeyCode::Up {
+                        return None;
+                    }
+                }
+            }
         }
         match key.code {
             KeyCode::Char('q') => self.quit = true,
@@ -572,6 +669,123 @@ impl App {
             },
         }
         None
+    }
+
+    /// Like `on_key`. Only a click on Apply or Switch changes the keyboard.
+    fn on_mouse(&mut self, mouse: MouseEvent) -> Option<Request> {
+        let target = self.target_at(mouse.column, mouse.row);
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.dragging = None;
+                // Do not go on with half a color.
+                if self.typing.take().is_none() {
+                    return self.on_click(target?, mouse.column);
+                }
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if let Some((row, area)) = self.dragging {
+                    self.set_gauge(row, area, mouse.column);
+                }
+            }
+            MouseEventKind::Up(_) => self.dragging = None,
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+                if self.typing.is_none() && matches!(target, Some(Target::Effect(_))) =>
+            {
+                self.pane = Pane::Main;
+                self.on_button = false;
+                self.effect = if mouse.kind == MouseEventKind::ScrollUp {
+                    self.effect.saturating_sub(1)
+                } else {
+                    (self.effect + 1).min(EFFECTS.len() - 1)
+                };
+            }
+            _ => {}
+        }
+        None
+    }
+
+    fn target_at(&self, x: u16, y: u16) -> Option<Target> {
+        let targets = self.targets.borrow();
+        let hit = targets
+            .iter()
+            .find(|(area, _)| area.contains(Position { x, y }));
+        hit.map(|(_, target)| *target)
+    }
+
+    fn on_click(&mut self, target: Target, x: u16) -> Option<Request> {
+        let was_on_button = std::mem::take(&mut self.on_button);
+        let row_pane = if self.screen == 0 {
+            Pane::Settings
+        } else {
+            Pane::Main
+        };
+        match target {
+            Target::Tab(screen) => {
+                self.screen = screen;
+                self.pane = Pane::Main;
+            }
+            Target::Effect(effect) => {
+                self.effect = effect;
+                self.pane = Pane::Main;
+            }
+            Target::Profile(n) => {
+                self.selected_profile = n;
+                self.pane = Pane::Main;
+            }
+            Target::Refresh if !self.busy => return Some(Request::Refresh),
+            Target::Refresh => {}
+            Target::Button => {
+                self.pane = row_pane;
+                self.on_button = true;
+                return self.on_key(KeyCode::Enter.into());
+            }
+            Target::Row(row, area) => {
+                let selected = if self.screen == 0 {
+                    &mut self.setting
+                } else {
+                    &mut self.travel_row
+                };
+                let was_here = *selected == row && self.pane == row_pane && !was_on_button;
+                *selected = row;
+                self.pane = row_pane;
+                let end = area.start + area.gauge;
+                if (area.start..end).contains(&x) {
+                    self.dragging = Some((row, area));
+                    self.set_gauge(row, area, x);
+                } else if was_here && (area.start.saturating_sub(3)..area.start).contains(&x) {
+                    self.change(false); // the arrow before the value
+                } else if was_here && (end..end + 20).contains(&x) {
+                    self.change(true); // the value itself, and the arrow after it
+                }
+            }
+        }
+        None
+    }
+
+    /// What ←→ do on the row the user is on.
+    fn change(&mut self, up: bool) {
+        if self.screen == 0 {
+            self.adjust(up);
+        } else {
+            self.adjust_travel(up);
+        }
+    }
+
+    /// Fills a gauge up to the mouse.
+    fn set_gauge(&mut self, row: usize, area: ValueArea, x: u16) {
+        let filled = (x + 1).saturating_sub(area.start).min(area.gauge);
+        let part = |of: u16| (filled * of / area.gauge.max(1)) as u8;
+        // All gauges go up to 100% or 4 mm.
+        let percent = part(100 / STEP as u16) * STEP;
+        let travel = Travel::from_tenths(part(40));
+        match (self.screen, row) {
+            (0, _) if SETTINGS[row] == Setting::Speed => self.speed = percent,
+            (0, _) if SETTINGS[row] == Setting::Brightness => self.brightness = percent,
+            (2, 0) => self.point = travel,
+            (2, 2) => self.rapid.press = travel,
+            (2, 3) => self.rapid.release = travel,
+            _ => {}
+        }
     }
 
     fn panes(&self) -> &'static [Pane] {
@@ -600,7 +814,8 @@ impl App {
         match code {
             KeyCode::Up if self.selected_profile == 0 => self.pane = Pane::Tabs,
             KeyCode::Up => self.selected_profile -= 1,
-            KeyCode::Down => self.selected_profile = (self.selected_profile + 1).min(2),
+            KeyCode::Down if self.selected_profile == 2 => self.on_button = true,
+            KeyCode::Down => self.selected_profile += 1,
             KeyCode::Esc => self.pane = Pane::Tabs,
             KeyCode::Enter if !self.busy => return Some(Request::Profile(self.selected_profile)),
             _ => {}
@@ -612,18 +827,10 @@ impl App {
         match code {
             KeyCode::Up if self.travel_row == 0 => self.pane = Pane::Tabs,
             KeyCode::Up => self.travel_row -= 1,
-            KeyCode::Down => self.travel_row = (self.travel_row + 1).min(TRAVEL_ROWS.len() - 1),
+            KeyCode::Down if self.travel_row == TRAVEL_ROWS.len() - 1 => self.on_button = true,
+            KeyCode::Down => self.travel_row += 1,
             KeyCode::Esc => self.pane = Pane::Tabs,
-            KeyCode::Left | KeyCode::Right => {
-                let up = code == KeyCode::Right;
-                match self.travel_row {
-                    0 => self.point = self.point.step(up),
-                    1 => self.rapid_on = !self.rapid_on,
-                    2 if self.rapid_on => self.rapid.press = self.rapid.press.step(up),
-                    3 if self.rapid_on => self.rapid.release = self.rapid.release.step(up),
-                    _ => {}
-                }
-            }
+            KeyCode::Left | KeyCode::Right => self.adjust_travel(code == KeyCode::Right),
             KeyCode::Enter if !self.busy => {
                 let (point, rapid) = self.actuation();
                 return Some(Request::Actuation(point, rapid));
@@ -633,8 +840,18 @@ impl App {
         None
     }
 
+    fn adjust_travel(&mut self, up: bool) {
+        match self.travel_row {
+            0 => self.point = self.point.step(up),
+            1 => self.rapid_on = !self.rapid_on,
+            2 if self.rapid_on => self.rapid.press = self.rapid.press.step(up),
+            3 if self.rapid_on => self.rapid.release = self.rapid.release.step(up),
+            _ => {}
+        }
+    }
+
     /// What Enter would send.
-    fn actuation(&self) -> (Travel, Option<RapidTrigger>) {
+    fn actuation(&self) -> Actuation {
         (self.point, self.rapid_on.then_some(self.rapid))
     }
 
@@ -648,7 +865,8 @@ impl App {
         match code {
             KeyCode::Up if *row == 0 => self.pane = Pane::Tabs,
             KeyCode::Up => *row -= 1,
-            KeyCode::Down => *row = (*row + 1).min(last),
+            KeyCode::Down if *row < last => *row += 1,
+            KeyCode::Down => self.on_button = in_settings,
             KeyCode::Esc if in_settings => self.pane = Pane::Main,
             KeyCode::Esc => self.pane = Pane::Tabs,
             KeyCode::Left if in_settings => self.adjust(false),
@@ -745,7 +963,7 @@ impl App {
         }
     }
 
-    // What the screens say. The look decides where and how.
+    // What the screens say. `draw` decides where and how.
 
     fn profile_text(&self) -> String {
         match self.active_profile {
@@ -754,7 +972,8 @@ impl App {
         }
     }
 
-    fn apply(&self, done: bool, what: &str) -> Action {
+    /// `applied` is what to say if it is `done`.
+    fn apply(&self, done: bool, what: &str, applied: &str) -> Action {
         Action {
             button: match self.active_profile {
                 Some(n) => format!("Enter  Apply to profile {}", n + 1),
@@ -762,7 +981,7 @@ impl App {
             },
             done,
             note: if done {
-                format!("✓ the keyboard has this {what}")
+                applied.into()
             } else {
                 format!("● not applied yet, replaces the {what} there now")
             },
@@ -770,12 +989,29 @@ impl App {
     }
 
     fn apply_lighting(&self) -> Action {
-        self.apply(self.is_applied(), "lighting")
+        self.apply(
+            self.is_applied(),
+            "lighting",
+            "✓ the keyboard has this lighting",
+        )
     }
 
     fn apply_actuation(&self) -> Action {
-        let sent = self.active_profile.and_then(|n| self.actuated[n as usize]);
-        self.apply(sent == Some(self.actuation()), "actuation")
+        let done = self.last_actuation() == Some(self.actuation());
+        self.apply(done, "actuation", "✓ last set by gimmictl")
+    }
+
+    /// The first one matters most, in case there is no room for all.
+    fn travel_notes(&self) -> [&'static str; 3] {
+        [
+            if self.last_actuation().is_some() {
+                "Applies to all keys. Shows what gimmictl last set; the keyboard cannot tell."
+            } else {
+                "Applies to all keys. Shows defaults: nothing is remembered for this profile."
+            },
+            "Lower registers sooner, higher needs a deeper press.",
+            "Rapid trigger releases and presses again on small movements.",
+        ]
     }
 
     fn switch_profile(&self) -> Action {
@@ -850,11 +1086,20 @@ impl App {
         let screen = SCREENS[self.screen];
         match (self.pane, self.screen) {
             (Pane::Tabs, _) => format!("Screens › {screen}"),
+            _ if self.on_button => format!("{screen} › {}", self.button_name()),
             (Pane::Settings, _) => format!("{screen} › {}", SETTINGS[self.setting].name()),
             (Pane::Main, 0) => format!("{screen} › {}", self.effect().name),
             (Pane::Main, 1) => format!("{screen} › Profile {}", self.selected_profile + 1),
             (Pane::Main, 2) => format!("{screen} › {}", TRAVEL_ROWS[self.travel_row].trim()),
             _ => screen.into(),
+        }
+    }
+
+    fn button_name(&self) -> &'static str {
+        if self.screen == 1 {
+            "Switch"
+        } else {
+            "Apply"
         }
     }
 
@@ -872,6 +1117,7 @@ impl App {
                 ("a", "animation on/off"),
                 ("q", "quit"),
             ],
+            _ if self.on_button => &[("Enter", "press"), ("↑", "back up"), ("q", "quit")],
             (Pane::Settings, _) | (_, 2) => &[
                 ("↑↓", "move"),
                 ("←→", "change"),
@@ -900,17 +1146,15 @@ mod tests {
     use super::*;
     use ratatui::{backend::TestBackend, Terminal};
 
-    const LOOKS: [Look; 2] = [Look::A, Look::B];
-
     fn press(app: &mut App, codes: &[KeyCode]) -> Option<Request> {
         codes
             .iter()
             .fold(None, |_, code| app.on_key((*code).into()))
     }
 
-    fn screen(look: Look, app: &App, width: u16, height: u16) -> String {
+    fn screen(app: &App, width: u16, height: u16) -> String {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-        terminal.draw(|f| look.draw(app, f)).unwrap();
+        terminal.draw(|f| draw::draw(app, f)).unwrap();
         terminal.backend().to_string()
     }
 
@@ -964,6 +1208,157 @@ mod tests {
         assert_eq!(at(&[Char('4')]), (3, Pane::Main)); // has no settings pane
     }
 
+    fn mouse(app: &mut App, kind: MouseEventKind, (column, row): (u16, u16)) -> Option<Request> {
+        app.on_mouse(MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        })
+    }
+
+    /// Clicks on the first `text` on screen, `right` columns from its start.
+    fn click(app: &mut App, size: (u16, u16), text: &str, right: u16) -> Option<Request> {
+        let shown = screen(app, size.0, size.1);
+        // The backend puts a quote before each line.
+        let at = shown.lines().zip(0..).find_map(|(line, y)| {
+            let before = line.split_once(text)?.0.chars().count() as u16;
+            Some((before - 1 + right, y))
+        });
+        let at = at.unwrap_or_else(|| panic!("no {text} in\n{shown}"));
+        mouse(app, MouseEventKind::Down(MouseButton::Left), at)
+    }
+
+    #[test]
+    fn only_the_button_changes_the_keyboard_when_clicked() {
+        for size in [(80, 24), (140, 45)] {
+            let mut app = App::new(true);
+            assert_eq!(click(&mut app, size, "breathing", 0), None);
+            assert_eq!(app.effect().name, "breathing");
+            assert_eq!(click(&mut app, size, "BRIGHTNESS", 0), None);
+            assert_eq!(
+                (app.pane, app.setting, app.brightness),
+                (Pane::Settings, 2, 100)
+            );
+            let sent = click(&mut app, size, "Enter  Apply", 0);
+            assert!(matches!(&sent, Some(Request::Light(l, _)) if l.effect.name == "breathing"));
+
+            assert_eq!(click(&mut app, size, "2 PROFILES", 0), None);
+            assert_eq!(click(&mut app, size, "PROFILE 3", 0), None);
+            let sent = click(&mut app, size, "Enter  Switch", 0);
+            assert_eq!(sent, Some(Request::Profile(2)));
+
+            assert_eq!(click(&mut app, size, "3 ACTUATION", 0), None);
+            app.busy = true;
+            assert_eq!(click(&mut app, size, "Enter  Apply", 0), None);
+            app.busy = false;
+            let sent = click(&mut app, size, "Enter  Apply", 0);
+            assert!(matches!(sent, Some(Request::Actuation(..))));
+
+            // Everywhere else, every click is harmless.
+            for number in 0..SCREENS.len() {
+                (app.screen, app.pane) = (number, Pane::Main);
+                screen(&app, size.0, size.1);
+                for (x, y) in (0..size.1).flat_map(|y| (0..size.0).map(move |x| (x, y))) {
+                    (app.screen, app.pane) = (number, Pane::Main);
+                    let on = app.target_at(x, y);
+                    let sent = mouse(&mut app, MouseEventKind::Down(MouseButton::Left), (x, y));
+                    let may_send = matches!(on, Some(Target::Button | Target::Refresh));
+                    assert_eq!(sent.is_some(), may_send, "{on:?} at {x},{y}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gauges_follow_the_mouse() {
+        for (size, length) in [((80, 24), 20), ((140, 45), 40)] {
+            let mut app = App::new(true);
+            // A label starts 3 columns into its row, and the gauge 20.
+            click(&mut app, size, "SPEED", 17 + length / 2 - 1);
+            assert_eq!(app.speed, 50);
+            click(&mut app, size, "SPEED", 17 + length - 1);
+            assert_eq!(app.speed, 100);
+            // Also outside of it.
+            mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), (0, 0));
+            assert_eq!(app.speed, 0);
+            mouse(&mut app, MouseEventKind::Up(MouseButton::Left), (0, 0));
+            mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), (79, 0));
+            assert_eq!(app.speed, 0);
+            click(&mut app, size, "▶ SPEED", 18 + length + 1); // the value
+            assert_eq!(app.speed, STEP);
+            click(&mut app, size, "◀", 0);
+            assert_eq!(app.speed, 0);
+
+            press(&mut app, &[KeyCode::Char('3')]);
+            click(&mut app, size, "REGISTERS AT", 17 + length / 2 - 1);
+            assert_eq!(app.point, Travel::DEFAULT);
+            // The first click goes to the row, the next one changes it.
+            click(&mut app, size, "RAPID TRIGGER", 17);
+            assert!(!app.rapid_on);
+            click(&mut app, size, "RAPID TRIGGER", 17);
+            assert!(app.rapid_on);
+            click(&mut app, size, "PRESS", 15);
+            assert_eq!(app.rapid.press, actuation::MIN);
+        }
+    }
+
+    #[test]
+    fn the_effect_list_scrolls_and_stays_put() {
+        let mut app = App::new(true);
+        screen(&app, 80, 24);
+        let list = (3, 8);
+        app.effect = 0;
+        mouse(&mut app, MouseEventKind::ScrollUp, list);
+        assert_eq!(app.effect, 0);
+        for _ in 0..30 {
+            mouse(&mut app, MouseEventKind::ScrollDown, list);
+        }
+        assert_eq!(app.effect, EFFECTS.len() - 1);
+        screen(&app, 80, 24);
+        let clicked = app.target_at(list.0, list.1);
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), list);
+        screen(&app, 80, 24);
+        assert_eq!(app.target_at(list.0, list.1), clicked);
+        assert_eq!(clicked, Some(Target::Effect(app.effect)));
+    }
+
+    #[test]
+    fn the_button_can_be_reached_and_pressed() {
+        use KeyCode::*;
+        for (screen_key, rows, name) in [('1', 4, "Apply"), ('2', 3, "Switch"), ('3', 4, "Apply")] {
+            let mut app = App::new(true);
+            press(&mut app, &[Char(screen_key)]);
+            if screen_key == '1' {
+                press(&mut app, &[Right]);
+            }
+            press(&mut app, &vec![Down; rows - 1]);
+            assert!(!app.on_button);
+            let from_row = press(&mut app, &[Enter]);
+            assert_eq!(press(&mut app, &[Down, Down, Left, Right]), None);
+            assert!(app.on_button);
+            assert_shows(&app, &["▶ Enter", &format!("› {name}")]);
+            assert_eq!(press(&mut app, &[Enter]), from_row);
+            assert!(from_row.is_some());
+
+            press(&mut app, &[Up]);
+            assert!(!app.on_button);
+            assert_eq!(press(&mut app, &[Enter]), from_row); // still on the last row
+            let (screen, pane) = (app.screen, app.pane);
+            for leave in [Esc, Tab, Char('4')] {
+                (app.screen, app.pane) = (screen, pane);
+                press(&mut app, &[Down]);
+                assert!(app.on_button);
+                press(&mut app, &[leave]);
+                assert!(!app.on_button);
+            }
+        }
+        // The effect list has no button of its own.
+        let mut app = App::new(true);
+        press(&mut app, &[Down; 30]);
+        assert!(!app.on_button);
+    }
+
     #[test]
     fn builds_the_chosen_lighting() {
         use KeyCode::*;
@@ -1000,6 +1395,7 @@ mod tests {
                 keys: stored(keys),
                 sides: stored(sides),
             }),
+            actuation: None,
         };
         let mut app = App::new(false);
         app.on_update(info(&blue, &rainbow));
@@ -1016,7 +1412,7 @@ mod tests {
                 sides: stored(l),
             })
         };
-        app.on_update(Update::Profile(2, on(&rainbow)));
+        app.on_update(Update::Profile(2, on(&rainbow), None));
         assert_eq!(
             (app.lighting().unwrap(), app.zone),
             (rainbow.clone(), ZoneArg::Keys)
@@ -1024,7 +1420,7 @@ mod tests {
         press(&mut app, &[KeyCode::Right, KeyCode::Down, KeyCode::Right]);
         let edited = app.lighting().unwrap();
         assert!(!app.is_applied());
-        app.on_update(Update::Profile(1, on(&blue)));
+        app.on_update(Update::Profile(1, on(&blue), None));
         assert_eq!(app.lighting().unwrap(), edited);
 
         // The keyboard has the last word.
@@ -1047,14 +1443,51 @@ mod tests {
         let rapid = actuation::parse_rapid_trigger("0.3,0.4").unwrap();
         assert_eq!(sent, Some(Request::Actuation(mm("1.9"), Some(rapid))));
 
-        app.on_update(Update::Actuated(2, mm("1.9"), Some(rapid)));
-        for look in LOOKS {
-            assert_shows(look, &app, &["the keyboard has this", "profile 3"]);
-        }
+        app.on_update(Update::Actuated(2, (mm("1.9"), Some(rapid)), None));
+        assert_shows(&app, &["last set by gimmictl", "profile 3"]);
         press(&mut app, &[Left]);
-        for look in LOOKS {
-            assert_shows(look, &app, &["not applied yet"]);
-        }
+        assert_shows(&app, &["not applied yet"]);
+    }
+
+    #[test]
+    fn starts_from_the_remembered_actuation() {
+        use KeyCode::*;
+        let mm = |s| actuation::parse_travel(s).unwrap();
+        let rapid = actuation::parse_rapid_trigger("0.3,0.4").unwrap();
+        let (first, second) = ((mm("1.2"), Some(rapid)), (mm("3.0"), None));
+        let default = (Travel::DEFAULT, None);
+        let mut app = App::new(false);
+        app.on_update(Update::Info {
+            rows: vec![("model", "x".into())],
+            profile: Some(0),
+            lighting: None,
+            actuation: Some(first),
+        });
+        assert_eq!(app.actuation(), first);
+        press(&mut app, &[Char('3')]);
+        let text = screen(&app, 80, 24);
+        assert!(text.contains("last set by gimmictl"), "{text}");
+
+        // Follows the profile, also to one that gimmictl has not set.
+        app.on_update(Update::Profile(1, None, None));
+        assert_eq!(app.actuation(), default);
+        let text = screen(&app, 80, 24);
+        assert!(
+            text.contains("not applied yet") && text.contains("Shows defaults"),
+            "{text}"
+        );
+        app.on_update(Update::Profile(2, None, Some(second)));
+        assert_eq!(app.actuation(), second);
+
+        // Keeps a change that was not applied yet.
+        press(&mut app, &[Left]);
+        app.on_update(Update::Profile(0, None, Some(first)));
+        assert_eq!(app.actuation(), (mm("2.9"), None));
+
+        // A warning does not hide that the keyboard was changed.
+        let warning = Some("could not remember this: x".into());
+        app.on_update(Update::Actuated(0, second, warning));
+        assert!(app.status[0].contains("sent") && app.status[1].contains("could not"));
     }
 
     #[test]
@@ -1100,37 +1533,35 @@ mod tests {
         assert_eq!(seen.last(), Some(&start));
     }
 
-    fn assert_shows(look: Look, app: &App, parts: &[&str]) {
-        let text = screen(look, app, 80, 24);
+    fn assert_shows(app: &App, parts: &[&str]) {
+        let text = screen(app, 80, 24);
         for part in parts {
-            assert!(text.contains(part), "{look:?}: {part} missing in\n{text}");
+            assert!(text.contains(part), "{part} missing in\n{text}");
         }
         println!("{text}");
     }
 
     #[test]
     fn draws_every_screen_at_any_size() {
-        for look in LOOKS {
-            for rgb in [true, false] {
-                let mut app = App::new(true);
-                app.rgb = rgb;
-                app.on_update(dry(&Request::Refresh));
-                for number in 0..SCREENS.len() {
-                    app.screen = number;
-                    for pane in [Pane::Tabs, Pane::Main, Pane::Settings] {
-                        app.pane = pane;
-                        for (w, h) in [
-                            (1, 1),
-                            (20, 5),
-                            (47, 12),
-                            (80, 24),
-                            (100, 32),
-                            (114, 40),
-                            (140, 45),
-                            (200, 60),
-                        ] {
-                            screen(look, &app, w, h);
-                        }
+        for rgb in [true, false] {
+            let mut app = App::new(true);
+            app.rgb = rgb;
+            app.on_update(dry(&Request::Refresh));
+            for number in 0..SCREENS.len() {
+                app.screen = number;
+                for pane in [Pane::Tabs, Pane::Main, Pane::Settings] {
+                    app.pane = pane;
+                    for (w, h) in [
+                        (1, 1),
+                        (20, 5),
+                        (47, 12),
+                        (80, 24),
+                        (100, 32),
+                        (114, 40),
+                        (140, 45),
+                        (200, 60),
+                    ] {
+                        screen(&app, w, h);
                     }
                 }
             }
@@ -1140,50 +1571,48 @@ mod tests {
     #[test]
     fn shows_what_matters_in_a_small_terminal() {
         use KeyCode::*;
-        for look in LOOKS {
-            let mut app = App::new(true);
-            app.on_update(dry(&Request::Refresh));
-            let parts = [
-                "▶ solid",
-                "ff8800",
-                "dry run",
-                "not applied yet",
-                "Lighting › solid",
-            ];
-            assert_shows(look, &app, &parts);
-            press(&mut app, &[Char('3')]);
-            let parts = [
-                "▶ REGISTERS AT",
-                "2.0 mm",
-                "Enter  Apply",
-                "cannot read the current",
-            ];
-            assert_shows(look, &app, &parts);
-            press(&mut app, &[Char('1')]);
+        let mut app = App::new(true);
+        app.on_update(dry(&Request::Refresh));
+        let parts = [
+            "▶ solid",
+            "ff8800",
+            "dry run",
+            "not applied yet",
+            "Lighting › solid",
+        ];
+        assert_shows(&app, &parts);
+        press(&mut app, &[Char('3')]);
+        let parts = [
+            "▶ REGISTERS AT",
+            "2.0 mm",
+            "Enter  Apply",
+            "nothing is remembered",
+        ];
+        assert_shows(&app, &parts);
+        press(&mut app, &[Char('1')]);
 
-            app.dry_run = false; // leaves more room
-            app.zone = ZoneArg::All;
-            let lighting = app.lighting().unwrap();
-            let stored = Stored::from(&lighting);
-            let now = OnKeyboard {
-                keys: stored,
-                sides: stored,
-            };
-            app.on_update(Update::Lit(1, lighting, app.zone, Some(now)));
-            assert_shows(look, &app, &["side lights follow the keys", "keys + sides"]);
-            app.zone = ZoneArg::Keys;
-            press(&mut app, &[Right]);
-            let parts = [
-                "▶ COLOR",
-                "profile 2",
-                "the keyboard has this",
-                "Lighting › Color",
-                "▇▇ ▇▇", // the preview
-            ];
-            assert_shows(look, &app, &parts);
-            press(&mut app, &[Char('2')]);
-            let parts = ["▶", "PROFILE 1", "PROFILE 2", "● active", "Switch to"];
-            assert_shows(look, &app, &parts);
-        }
+        app.dry_run = false; // leaves more room
+        app.zone = ZoneArg::All;
+        let lighting = app.lighting().unwrap();
+        let stored = Stored::from(&lighting);
+        let now = OnKeyboard {
+            keys: stored,
+            sides: stored,
+        };
+        app.on_update(Update::Lit(1, lighting, app.zone, Some(now)));
+        assert_shows(&app, &["side lights follow the keys", "keys + sides"]);
+        app.zone = ZoneArg::Keys;
+        press(&mut app, &[Right]);
+        let parts = [
+            "▶ COLOR",
+            "profile 2",
+            "the keyboard has this",
+            "Lighting › Color",
+            "▇▇ ▇▇", // the preview
+        ];
+        assert_shows(&app, &parts);
+        press(&mut app, &[Char('2')]);
+        let parts = ["▶", "PROFILE 1", "PROFILE 2", "● active", "Switch to"];
+        assert_shows(&app, &parts);
     }
 }

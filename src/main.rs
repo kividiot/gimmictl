@@ -3,11 +3,11 @@ mod tui;
 
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use gimmictl::{
-    actuation::{self, parse_rapid_trigger, parse_travel, RapidTrigger, Travel},
+    actuation::{self, parse_rapid_trigger, parse_travel, Actuation, RapidTrigger, Travel},
     device::{self, Found, Keyboard},
     lighting::{self, parse_color, Lighting, Stored, Zone, EFFECTS},
     models::{self, MODELS},
-    protocol as p,
+    protocol as p, saved,
 };
 use std::{
     fs,
@@ -48,9 +48,9 @@ struct Cli {
     /// Change settings on a model nobody has tested yet
     #[arg(long, global = true)]
     allow_untested: bool,
-    /// The design of the terminal app. Temporary, to compare two of them
-    #[arg(long, global = true, hide = true, value_enum, default_value = "a")]
-    look: tui::Look,
+    /// Leave the mouse to the terminal in the terminal app, for example to select text
+    #[arg(long)]
+    no_mouse: bool,
     /// Without a command, the terminal app opens
     #[command(subcommand)]
     command: Option<Command>,
@@ -162,7 +162,7 @@ fn main() -> ExitCode {
 fn run(cli: Cli) -> Result<(), String> {
     let Some(command) = &cli.command else {
         if stdin().is_terminal() && stdout().is_terminal() {
-            return tui::run(cli.dry_run, cli.allow_untested, cli.look);
+            return tui::run(cli.dry_run, cli.allow_untested, !cli.no_mouse);
         }
         Cli::command().print_help().map_err(|e| e.to_string())?;
         return Err("the terminal app needs a terminal; pass a command instead".into());
@@ -394,18 +394,28 @@ fn info(cli: &Cli) -> Result<(), String> {
     // One part not answering must not hide the rest: the LED firmware was seen to go quiet
     // after a polling change until the keyboard was replugged.
     let mut answers = 0;
+    let (mut active, mut mode) = (None, None);
     for (label, request, show) in &info_queries() {
         match link.query(label, request) {
             Ok(None) => answers += 1,
             Ok(Some(reply)) => {
                 answers += 1;
                 println!("{:<17}{}", format!("{label}:"), show(&reply));
+                if *request == p::get_profile() {
+                    active = Some(reply);
+                } else if *request == actuation::get_mode() {
+                    mode = Some(reply);
+                }
             }
             Err(e) => println!("{:<17}no answer ({e})", format!("{label}:")),
         }
     }
     if answers == 0 {
         return Err("the keyboard did not answer".into());
+    }
+    if let Link::Real { found, .. } = &link {
+        let last = last_actuation(found, active.as_ref(), mode.as_ref());
+        println!("{:<17}{}", format!("{LAST_ACTUATION}:"), last.text);
     }
     Ok(())
 }
@@ -529,6 +539,57 @@ fn describe_actuation(point: Travel, rapid: Option<RapidTrigger>) -> String {
     format!("actuation {point}, rapid trigger {rapid}")
 }
 
+const LAST_ACTUATION: &str = "last actuation";
+
+/// The actuation gimmictl last sent to the active profile.
+struct LastActuation {
+    /// `None` if it is unknown or not in use.
+    value: Option<Actuation>,
+    text: String,
+}
+
+/// Takes the replies about the active profile and the actuation mode, if there were any.
+fn last_actuation(
+    found: &Found,
+    active: Option<&p::Report>,
+    mode: Option<&p::Report>,
+) -> LastActuation {
+    let last = active
+        .ok_or("the active profile is unknown".into())
+        .and_then(p::parse_profile_and_layer)
+        .and_then(|active| saved::load(&saved::path()?, found.id, active));
+    let preset = mode.is_some_and(actuation::uses_preset);
+    let text = match last {
+        Ok(Some((point, rapid))) => format!(
+            "{} (set by gimmictl{})",
+            describe_actuation(point, rapid).trim_start_matches("actuation "),
+            if preset { ", not in use now" } else { "" }
+        ),
+        Ok(None) => "unknown, nothing remembered for this profile".into(),
+        Err(ref e) => format!("unknown ({e})"),
+    };
+    LastActuation {
+        value: last.ok().flatten().filter(|_| !preset),
+        text,
+    }
+}
+
+/// Remembers what was sent, or forgets the old value if sending failed halfway. Returns a warning
+/// if that did not work, as the keyboard itself was changed.
+fn remember_actuation(
+    found: &Found,
+    active: (u8, u8),
+    value: Actuation,
+    sent: Result<(), String>,
+) -> Result<Option<String>, String> {
+    let value = sent.is_ok().then_some(value);
+    let stored = saved::path().and_then(|path| saved::store(&path, found.id, active, value));
+    sent?;
+    Ok(stored
+        .err()
+        .map(|e| format!("could not remember this: {e}")))
+}
+
 fn set_actuation(cli: &Cli, point: Travel, rapid: Option<RapidTrigger>) -> Result<(), String> {
     let link = Link::open(cli, true)?;
     let active = match link.query("active profile query", &p::get_profile())? {
@@ -539,16 +600,22 @@ fn set_actuation(cli: &Cli, point: Travel, rapid: Option<RapidTrigger>) -> Resul
         }
     };
     let report = actuation::set_all_keys(active, point, rapid)?;
-    link.send("custom actuation", &actuation::use_custom())?;
-    link.send("actuation", &report)?;
-    if !cli.dry_run {
-        println!(
-            "sent to profile {}, layer {}: {}",
-            active.0 + 1,
-            active.1 + 1,
-            describe_actuation(point, rapid)
-        );
-        println!("gimmictl cannot read the values back, so press some keys to check.");
+    let sent = link
+        .send("custom actuation", &actuation::use_custom())
+        .and_then(|()| link.send("actuation", &report));
+    let Link::Real { found, .. } = &link else {
+        return sent;
+    };
+    let warning = remember_actuation(found, active, (point, rapid), sent)?;
+    println!(
+        "sent to profile {}, layer {}: {}",
+        active.0 + 1,
+        active.1 + 1,
+        describe_actuation(point, rapid)
+    );
+    println!("gimmictl cannot read the values back, so press some keys to check.");
+    if let Some(warning) = warning {
+        eprintln!("warning: {warning}");
     }
     Ok(())
 }
