@@ -14,8 +14,6 @@ use std::{
     io::{stdin, stdout, IsTerminal, Write},
     path::{Path, PathBuf},
     process::ExitCode,
-    thread::sleep,
-    time::{Duration, Instant},
 };
 
 const HELP: &str = "\
@@ -71,10 +69,10 @@ enum Command {
         #[arg(value_parser = clap::value_parser!(u8).range(1..=3))]
         number: u8,
     },
-    /// Set the polling rate of the active profile, in Hz
+    /// Show the polling rate, or set it in Hz (needs RF firmware 200 or later)
     Polling {
         #[arg(value_parser = ["8000", "4000", "2000", "1000", "500", "250", "125"])]
-        hz: String,
+        hz: Option<String>,
     },
     /// Set when the lights go to sleep: minutes, or "never" (wired models only)
     Sleep {
@@ -198,7 +196,10 @@ fn run(cli: Cli) -> Result<(), String> {
         Command::Save { file } => save(&cli, file),
         Command::Restore { file } => restore(&cli, file),
         Command::Profile { number } => profile(&cli, number - 1),
-        Command::Polling { hz } => polling(&cli, hz.parse().map_err(|_| "invalid polling rate")?),
+        Command::Polling { hz } => {
+            let hz = hz.as_ref().map(|hz| hz.parse()).transpose();
+            polling(&cli, hz.map_err(|_| "invalid polling rate")?)
+        }
         Command::Actuation {
             point,
             rapid_trigger,
@@ -306,11 +307,10 @@ fn show(label: &str, report: &p::Report) {
     println!("would send {label}: {}", hex(report));
 }
 
-fn describe_interval(interval: &str) -> String {
-    match p::rate_for_interval(interval) {
-        Some(hz) => format!("{interval} ({hz} Hz)"),
-        None => interval.into(),
-    }
+fn describe_polling(hz: Option<u16>) -> String {
+    hz.map_or("not reported by this firmware".into(), |hz| {
+        format!("{hz} Hz")
+    })
 }
 
 fn describe_sleep(seconds: Option<u16>) -> String {
@@ -324,7 +324,7 @@ fn describe_sleep(seconds: Option<u16>) -> String {
 type Show = fn(&p::Report) -> String;
 
 /// What the keyboard can report about itself, and how to read each reply.
-fn info_queries() -> [(&'static str, p::Report, Show); 8] {
+fn info_queries() -> [(&'static str, p::Report, Show); 9] {
     [
         (
             "main firmware",
@@ -339,6 +339,9 @@ fn info_queries() -> [(&'static str, p::Report, Show); 8] {
         ),
         ("active profile", p::get_profile(), |r| {
             p::parse_profile(r).map_or_else(|e| e, |n| (n + 1).to_string())
+        }),
+        ("polling rate", p::get_polling(), |r| {
+            describe_polling(p::parse_polling(r))
         }),
         ("sleep timer", p::get_sleep(), |r| {
             describe_sleep(p::parse_sleep(r))
@@ -357,7 +360,7 @@ fn info_queries() -> [(&'static str, p::Report, Show); 8] {
     ]
 }
 
-fn describe_device(found: &Found) -> [(&'static str, String); 3] {
+fn describe_device(found: &Found) -> [(&'static str, String); 2] {
     let tested = if models::is_tested(found.id) {
         ""
     } else {
@@ -374,12 +377,6 @@ fn describe_device(found: &Found) -> [(&'static str, String); 3] {
         (
             "connection",
             format!("{}, USB port {}", found.node.display(), found.port()),
-        ),
-        (
-            "advertised poll",
-            found
-                .interval()
-                .map_or("unknown".into(), |i| describe_interval(&i)),
         ),
     ]
 }
@@ -620,41 +617,36 @@ fn set_actuation(cli: &Cli, point: Travel, rapid: Option<RapidTrigger>) -> Resul
     Ok(())
 }
 
-fn polling(cli: &Cli, hz: u16) -> Result<(), String> {
-    let link = Link::open(cli, true)?;
-    let profile = match link.query("active profile query", &p::get_profile())? {
-        Some(reply) => p::parse_profile(&reply)?,
-        None => {
-            println!("(assuming the keyboard answers profile 1)");
-            0
+fn polling(cli: &Cli, hz: Option<u16>) -> Result<(), String> {
+    let link = Link::open(cli, hz.is_some())?;
+    if let Some(hz) = hz {
+        if let Some(reply) = link.query("RF firmware query", &p::get_firmware(p::FW_RF))? {
+            p::check_polling(&reply, hz)?;
         }
-    };
-    link.send("polling rate", &p::set_polling(profile, hz)?)?;
-    let Link::Real { found, .. } = &link else {
+        let profile = match link.query("active profile query", &p::get_profile())? {
+            Some(reply) => p::parse_profile(&reply)?,
+            None => {
+                println!("(assuming the keyboard answers profile 1)");
+                0
+            }
+        };
+        link.send("polling rate", &p::set_polling(profile, hz)?)?;
+    }
+    let Some(reply) = link.query("polling rate query", &p::get_polling())? else {
         return Ok(());
     };
-    println!("sent {hz} Hz for profile {}", profile + 1);
-
-    // Only a change in the advertised interval proves anything. The keyboard may reconnect to
-    // apply it, so look it up again each time.
-    let before = found.interval()?;
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while p::rate_for_interval(&before) != Some(hz) && Instant::now() < deadline {
-        if let Ok(now) = device::find().and_then(|f| f.interval()) {
-            if p::rate_for_interval(&now) == Some(hz) {
-                println!(
-                    "confirmed: the keyboard now advertises {}",
-                    describe_interval(&now)
-                );
-                return Ok(());
-            }
+    match (hz, p::parse_polling(&reply)) {
+        (None, stored) => println!("polling rate: {}", describe_polling(stored)),
+        (Some(hz), Some(stored)) if stored == hz => println!("polling rate set to {hz} Hz"),
+        (Some(hz), Some(stored)) => {
+            return Err(format!(
+                "the keyboard reports {stored} Hz instead of {hz} Hz"
+            ))
         }
-        sleep(Duration::from_millis(250));
+        (Some(hz), None) => println!(
+            "sent {hz} Hz, but not confirmed: this firmware does not report its polling rate"
+        ),
     }
-    println!(
-        "not confirmed: the keyboard advertises {}, which may not reflect the setting",
-        describe_interval(&before)
-    );
     Ok(())
 }
 

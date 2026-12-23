@@ -9,6 +9,7 @@ pub const FW_RF: u8 = 0x80;
 pub const FW_LED: u8 = 0xae;
 const GET_PROFILE: u8 = 0x85;
 const SET_POLLING: u8 = 0x04;
+const GET_POLLING: u8 = 0x84;
 const SET_PROFILE: u8 = 0x05;
 const SET_SLEEP: u8 = 0x12;
 const GET_SLEEP: u8 = 0x92;
@@ -16,15 +17,15 @@ const GET_SLEEP: u8 = 0x92;
 /// The timer is a 16-bit number of seconds; 65535 is reserved.
 pub const MAX_SLEEP_MINUTES: u16 = 65534 / 60;
 
-/// (Hz, value sent to the keyboard, interval sysfs shows for that rate)
-pub const RATES: [(u16, u8, &str); 7] = [
-    (8000, 0, "125us"),
-    (4000, 1, "250us"),
-    (2000, 2, "500us"),
-    (1000, 3, "1ms"),
-    (500, 4, "2ms"),
-    (250, 5, "4ms"),
-    (125, 6, "8ms"),
+/// (Hz, value sent to the keyboard). RF firmware 200 sends every 125 us, doubled `value` times.
+pub const RATES: [(u16, u8); 7] = [
+    (8000, 0),
+    (4000, 1),
+    (2000, 2),
+    (1000, 3),
+    (500, 4),
+    (250, 5),
+    (125, 6),
 ];
 
 /// Puts the checksum of everything before `at` into byte `at`.
@@ -81,7 +82,7 @@ pub fn set_sleep(minutes: Option<u16>) -> Result<Report, String> {
 /// settings into the reply. What they return is not confirmed on a keyboard yet.
 pub fn experimental_queries() -> Vec<(String, Report)> {
     let mut queries = vec![
-        ("polling (84)".into(), command(&[0x84])),
+        ("polling (84)".into(), get_polling()),
         ("key lighting (87)".into(), command(&[0x87])),
         ("side lighting (88)".into(), command(&[0x88])),
         ("actuation mode (9d)".into(), command(&[0x9d])),
@@ -104,12 +105,38 @@ pub fn parse_sleep(r: &Report) -> Option<u16> {
     }
 }
 
-/// `profile` is 0-based.
+/// Has a value that is no rate where the answer goes. Firmware that does not know this command sends
+/// it back, which would otherwise look like 8000 Hz.
+pub fn get_polling() -> Report {
+    command(&[GET_POLLING, 0, 0xff])
+}
+
+/// The stored polling rate in Hz, or `None` if the firmware does not report it.
+pub fn parse_polling(r: &Report) -> Option<u16> {
+    RATES.iter().find(|rate| rate.1 == r[2]).map(|rate| rate.0)
+}
+
+/// Why this rate must not be set, given the reply about the RF firmware. Version 100 stored 1000 Hz
+/// on a GMMK 3 HE 75% ISO, but then stopped responding until it was replugged. Other versions
+/// before 200 are unknown.
+pub fn check_polling(rf_firmware: &Report, hz: u16) -> Result<(), String> {
+    if hz == 8000 || u16::from_le_bytes([rf_firmware[1], rf_firmware[2]]) >= 0x200 {
+        return Ok(());
+    }
+    Err(format!(
+        "not changing the polling rate: RF firmware {} can stop responding until the keyboard is \
+         replugged. This needs version 200 or later",
+        parse_firmware(rf_firmware)
+    ))
+}
+
+/// `profile` is 0-based. The official app sends it too, but RF firmware 200 ignores it and has one
+/// rate for the whole keyboard.
 pub fn set_polling(profile: u8, hz: u16) -> Result<Report, String> {
     if profile > 2 {
         return Err(format!("invalid profile {profile}"));
     }
-    let (_, value, _) = RATES
+    let (_, value) = RATES
         .iter()
         .find(|r| r.0 == hz)
         .ok_or("polling rate must be 8000, 4000, 2000, 1000, 500, 250 or 125")?;
@@ -131,10 +158,6 @@ pub fn parse_profile_and_layer(r: &Report) -> Result<(u8, u8), String> {
         return Err(format!("unexpected profile reply {:02x?}", &r[..8]));
     }
     Ok((r[1], r[2]))
-}
-
-pub fn rate_for_interval(interval: &str) -> Option<u16> {
-    RATES.iter().find(|r| r.2 == interval).map(|r| r.0)
 }
 
 #[cfg(test)]
@@ -201,6 +224,16 @@ mod tests {
     }
 
     #[test]
+    fn protects_old_firmware_from_polling_changes() {
+        let version = |high| expected(&[128, 0, high]);
+        assert!(check_polling(&version(1), 1000)
+            .unwrap_err()
+            .contains("RF firmware 100"));
+        assert!(check_polling(&version(1), 8000).is_ok());
+        assert!(check_polling(&version(2), 1000).is_ok());
+    }
+
+    #[test]
     fn rejects_bad_input() {
         assert!(set_profile(3).is_err());
         assert!(set_polling(3, 1000).is_err());
@@ -213,7 +246,11 @@ mod tests {
         assert_eq!(parse_firmware(&expected(&[240, 0x04, 0x01])), "104");
         assert_eq!(parse_profile(&expected(&[133, 2, 1])), Ok(2));
         assert_eq!(parse_profile_and_layer(&expected(&[133, 2, 1])), Ok((2, 1)));
-        assert_eq!(rate_for_interval("125us"), Some(8000));
-        assert_eq!(rate_for_interval("1ms"), Some(1000));
+        assert_eq!(get_polling(), expected(&[132, 0, 255, 0, 0, 0, 0, 124]));
+        assert_eq!(parse_polling(&get_polling()), None); // only echoed
+        for (hz, value) in RATES {
+            assert_eq!(8000 >> value, hz);
+            assert_eq!(parse_polling(&expected(&[132, 0, value])), Some(hz));
+        }
     }
 }

@@ -100,14 +100,6 @@ impl Found {
             .into()
     }
 
-    /// Polling interval the typing interface advertises, e.g. "125us".
-    pub fn interval(&self) -> Result<String, String> {
-        let path = self.usb.join(format!("{}:1.0/ep_81/interval", self.port()));
-        fs::read_to_string(&path)
-            .map(|s| s.trim().to_string())
-            .map_err(|e| format!("{}: {e}", path.display()))
-    }
-
     pub fn open(&self) -> Result<Keyboard, String> {
         OpenOptions::new()
             .read(true)

@@ -18,7 +18,7 @@ the lighting, as an impression only; `a` stops the animation. Everything also wo
     gimmictl light breathing --color 3060ff --speed 30
     gimmictl actuation 1.5 --rapid-trigger 0.3
     gimmictl sleep 10
-    gimmictl polling 1000
+    gimmictl polling
 
 Add `--dry-run` to any command that talks to the keyboard to print the bytes instead of sending
 them, or `--verbose` to see what is exchanged, which helps in bug reports. `gimmictl models` and
@@ -38,7 +38,7 @@ Early. "Tried" means on one keyboard, a GMMK 3 HE 75% ISO (`342d:e3f3`).
 | `dump` | Yes. Its key tables (`e5`) only echo on RF firmware 100; 200 should answer |
 | `sleep` | No: the keyboard answers but does not store the timer (main firmware 103, RF 100, LED 100) |
 | `actuation` | Yes, with and without `--rapid-trigger`, judged by feel; stored per profile |
-| `polling` | Sent and accepted, but the effect is not confirmed |
+| `polling` | Showing the rate: yes. Setting it: no. On RF firmware 100 the keyboard accepted 1000 Hz and then stopped responding until it was replugged, so gimmictl only allows other rates than 8000 Hz from RF firmware 200, where it is untested |
 
 The other GMMK 3 HE and PRO HE models use the same protocol but are untested, so changing their
 settings needs `--allow-untested`. Keyboards without HE use other protocols and are not supported yet.
