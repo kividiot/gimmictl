@@ -152,6 +152,9 @@ fn parse_minutes(s: &str) -> Result<Minutes, String> {
 }
 
 fn main() -> ExitCode {
+    // Rust ignores SIGPIPE, which turns `gimmictl examine | head` into a panic. End quietly instead.
+    // SAFETY: nothing else has run yet, and the default action is always valid.
+    unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
     match run(Cli::parse()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
