@@ -5,6 +5,7 @@ use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use gimmictl::{
     actuation::{self, parse_rapid_trigger, parse_travel, Actuation, RapidTrigger, Travel},
     device::{self, Found, Keyboard},
+    examine,
     lighting::{self, parse_color, Lighting, Stored, Zone, EFFECTS},
     models::{self, MODELS},
     protocol as p, saved,
@@ -20,6 +21,7 @@ const HELP: &str = "\
 Examples:
   gimmictl                                         Open the terminal app
   gimmictl info                                    What is connected, and its firmware
+  gimmictl examine                                 Describe any GMMK, sending nothing
   gimmictl light --color ff8800                    Solid orange
   gimmictl light breathing --color 3060ff          Pulsing blue
   gimmictl light rainbow --zone keys               Rainbow, leaving the side setting alone
@@ -60,6 +62,8 @@ enum Command {
     Info,
     /// Read stored settings as raw bytes; changes nothing (experimental)
     Dump,
+    /// Describe any connected GMMK keyboard, also unsupported ones; sends nothing to it
+    Examine,
     /// List supported models
     Models,
     /// List lighting effects
@@ -193,6 +197,7 @@ fn run(cli: Cli) -> Result<(), String> {
         }
         Command::Info => info(&cli),
         Command::Dump => dump(&cli),
+        Command::Examine => examine(&cli),
         Command::Save { file } => save(&cli, file),
         Command::Restore { file } => restore(&cli, file),
         Command::Profile { number } => profile(&cli, number - 1),
@@ -416,6 +421,26 @@ fn info(cli: &Cli) -> Result<(), String> {
     if let Link::Real { found, .. } = &link {
         let last = last_actuation(found, active.as_ref(), mode.as_ref());
         println!("{:<17}{}", format!("{LAST_ACTUATION}:"), last.text);
+    }
+    Ok(())
+}
+
+fn examine(cli: &Cli) -> Result<(), String> {
+    if cli.dry_run {
+        println!(
+            "examine sends nothing; it would only read {}",
+            examine::USB_DEVICES
+        );
+        return Ok(());
+    }
+    let devices = examine::scan(Path::new(examine::USB_DEVICES))
+        .map_err(|e| format!("cannot read {}: {e}", examine::USB_DEVICES))?;
+    if devices.is_empty() {
+        return Err("no GMMK keyboard found on USB; is it connected with a cable?".into());
+    }
+    println!("gimmictl {}, nothing was sent\n", env!("CARGO_PKG_VERSION"));
+    for device in &devices {
+        println!("{device}");
     }
     Ok(())
 }
@@ -664,7 +689,7 @@ mod tests {
             .lines()
             .filter_map(|l| l.strip_prefix("  gimmictl "))
             .collect();
-        assert_eq!(examples.len(), 11);
+        assert_eq!(examples.len(), 12);
         for line in examples {
             let command = line.split("  ").next().unwrap();
             let cli = Cli::try_parse_from(format!("gimmictl {command}").split_whitespace())

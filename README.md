@@ -11,6 +11,7 @@ the mouse, hold Shift or start it with `--no-mouse`. In terminals with 24-bit co
 the lighting, as an impression only; `a` stops the animation. Everything also works as a command:
 
     gimmictl info
+    gimmictl examine
     gimmictl profile 2
     gimmictl save my-lights.txt
     gimmictl restore my-lights.txt
@@ -31,6 +32,7 @@ Early. "Tried" means on one keyboard, a GMMK 3 HE 75% ISO (`342d:e3f3`).
 | Command | Tried on a keyboard |
 |---|---|
 | `info` | Yes |
+| `examine` | Yes |
 | `profile` | Yes |
 | Terminal app | Yes |
 | `light` | Yes: 14 of the 19 effects seen so far, stored per profile. The side lights follow the keys and turn red with caps lock; their own setting is stored but has no visible effect |
@@ -42,6 +44,10 @@ Early. "Tried" means on one keyboard, a GMMK 3 HE 75% ISO (`342d:e3f3`).
 
 The other GMMK 3 HE and PRO HE models use the same protocol but are untested, so changing their
 settings needs `--allow-untested`. Keyboards without HE use other protocols and are not supported yet.
+
+`gimmictl examine` also recognizes the GMMK PRO, GMMK 2, GMMK 3, GMMK 3 PRO, Numpad, Eternal and GMBK.
+It shows the model, USB version and interfaces from what Linux already knows. It never opens the
+keyboard or sends anything to it, and it leaves out the serial number.
 
 There are no firmware updates, calibration or factory reset. The keyboard stores settings in
 flash. It can report its lighting, profile and actuation mode, but not everything else.

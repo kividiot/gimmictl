@@ -83,7 +83,7 @@ pub fn find() -> Result<Found, String> {
         });
     }
     match found.len() {
-        0 => Err("no supported keyboard found (see `gimmictl models`)".into()),
+        0 => Err("no supported keyboard found (try `gimmictl examine`)".into()),
         1 => Ok(found.remove(0)),
         n => Err(format!(
             "{n} matching keyboards found; leave only one plugged in"

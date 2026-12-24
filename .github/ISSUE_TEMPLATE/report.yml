@@ -22,7 +22,7 @@ body:
     id: info
     attributes:
       label: Output of `gimmictl --verbose info`
-      description: This only reads from the keyboard. If your model is not found, paste the keyboard's line from `lsusb` instead.
+      description: This only reads from the keyboard. If your model is not supported, paste the output of `gimmictl examine` instead, which sends nothing.
       render: text
     validations:
       required: true
